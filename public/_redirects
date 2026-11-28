@@ -1,0 +1,3 @@
+# SPA fallback برای میزبان‌هایی که این فایل را می‌خوانند (Netlify / Cloudflare Pages).
+# Render این فایل را نمی‌خواند؛ برای Render باید Rewrite در داشبورد تنظیم شود (CHANGELOG-PHASE-1.md را ببینید).
+/*    /index.html   200

@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { Routes, Route, Link, Navigate, useLocation, useNavigationType, matchPath } from 'react-router-dom';
 import {
   Sun, Moon, BookOpen, Volume2, Search, Star, FileText,
   MessageSquareQuote, ArrowLeft, Play, Pause, Lock, MessageSquare,
@@ -6,6 +7,23 @@ import {
   LogOut, Loader2, AlertCircle, KeyRound, Shield, Ban, Trash2, Users, CheckCircle2,
   ShoppingCart, Package, CreditCard
 } from 'lucide-react';
+import { apiRequest, formatToman, API_BASE_URL, FILES_BASE_URL } from './lib/api.js';
+import { validatePostalCode, toEnglishDigits } from './lib/postalCode.js';
+import { PATHS, isAuthorRole, isAdminRole, safeInternalPath } from './routes/paths.js';
+import RequireAuth from './routes/RequireAuth.jsx';
+import useSafeNavigate from './routes/useSafeNavigate.js';
+import SiteNav from './components/SiteNav.jsx';
+import Lazy from './routes/Lazy.jsx';
+import NotFoundPage from './pages/NotFoundPage.jsx';
+import PricingPage from './pages/PricingPage.jsx';
+import OrderTrackingPage from './pages/OrderTrackingPage.jsx';
+import PublicTrackingPage from './pages/PublicTrackingPage.jsx';
+import MyOrdersPage from './pages/MyOrdersPage.jsx';
+import AdminOrdersPage from './pages/AdminOrdersPage.jsx';
+import AdminPricingPage from './pages/AdminPricingPage.jsx';
+import PriceBreakdown, { useOrderQuotes } from './components/PriceBreakdown.jsx';
+import CoverImage from './components/CoverImage.jsx';
+import CoverUploader from './components/CoverUploader.jsx';
 
 // ---------------------------------------------------------------------------
 // لوگو: نسخه‌ی SVG برگرفته از لوگوی «آنکت‌نویس» (حرف A در بیضی قرمز + امضای وصل)
@@ -33,10 +51,7 @@ function Logo({ size = 40, className = "" }) {
 // چون همه‌ی مسیرها خودشان با /api شروع می‌شوند.
 // VITE_API_URL = «/» (یا خالی) یعنی API هم‌مبدأ با سایت است (Static Site با Rewrite مسیر /api به بک‌اند).
 // اگر اصلاً تنظیم نشده باشد (اجرای محلی) به http://localhost:4000 وصل می‌شود.
-const RAW_API_URL = import.meta.env?.VITE_API_URL;
-const API_BASE_URL = (RAW_API_URL === undefined ? 'http://localhost:4000' : RAW_API_URL).replace(/\/+$/, '').replace(/\/api$/, '');
-// آدرس پخش PDF و صوت؛ می‌تواند مستقیم به بک‌اند باشد (لینک امضاشده است و کوکی لازم ندارد) تا فایل‌های بزرگ از پروکسی Rewrite رد نشوند.
-const FILES_BASE_URL = (import.meta.env?.VITE_FILES_URL || API_BASE_URL).replace(/\/+$/, '').replace(/\/api$/, '');
+// (آدرس بک‌اند و apiRequest به src/lib/api.js منتقل شد؛ رفتار قبلی حفظ شده است.)
 // نشست واقعی داخل کوکی httpOnly است و جاوااسکریپت به آن دسترسی ندارد (امن در برابر XSS).
 // نسخه‌ی قدیمی سایت توکن را در localStorage می‌گذاشت؛ این کلید فقط برای پاک‌کردن آن است.
 const LEGACY_TOKEN_KEY = 'anketnevis_token';
@@ -61,42 +76,56 @@ const ABOUT_CONTENT = {
   ],
 };
 
-// نمایش مبلغ به تومان با ارقام فارسی
-function formatToman(amount) {
-  return `${Number(amount || 0).toLocaleString('fa-IR')} تومان`;
-}
-
-async function apiRequest(path, { method = 'GET', body } = {}) {
-  const res = await fetch(`${API_BASE_URL}${path}`, {
-    method,
-    credentials: 'include', // کوکی نشست
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'anketnevis', // محافظ CSRF؛ بک‌اند بدون آن درخواست‌های تغییردهنده را رد می‌کند
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  let data = null;
-  try { data = await res.json(); } catch (_) { /* بدنه‌ی خالی */ }
-  if (!res.ok) {
-    throw new Error((data && data.error) || 'خطای ناشناخته از سرور');
-  }
-  return data;
-}
-
 export default function App() {
   const [darkMode, setDarkMode] = useState(true);
-  const [selectedBook, setSelectedBook] = useState(null);
-  const [activeCategory, setActiveCategory] = useState(null);
-  const [showDashboard, setShowDashboard] = useState(false);
-  const [showUserPanel, setShowUserPanel] = useState(false);
-  const [showAdminPanel, setShowAdminPanel] = useState(false);
-  const [showAuthModal, setShowAuthModal] = useState(false);
-  const [authMode, setAuthMode] = useState('login');
+
+  // --- مسیریابی: صفحه‌ی فعلی از روی آدرس (React Router) مشخص می‌شود، نه از state ---
+  const location = useLocation();
+  const navigate = useSafeNavigate(); // مثل useNavigate، ولی رفتن به همین صفحه‌ی فعلی ورودی تکراری در تاریخچه نمی‌سازد
+  const navType = useNavigationType();
+  const pathname = location.pathname;
+  const bookMatch = matchPath('/publications/:id', pathname);
+  const authorMatch = matchPath('/authors/:id', pathname);
+  const categoryMatch = matchPath('/library/:category', pathname);
+  const editMatch = matchPath('/dashboard/publications/:id/edit', pathname);
+  const bookId = bookMatch && /^\d+$/.test(bookMatch.params.id) ? Number(bookMatch.params.id) : null;
+  const authorId = authorMatch && /^\d+$/.test(authorMatch.params.id) ? Number(authorMatch.params.id) : null;
+  const editId = editMatch && /^\d+$/.test(editMatch.params.id) ? Number(editMatch.params.id) : null;
+  const activeCategory = categoryMatch && ['books', 'articles'].includes(categoryMatch.params.category) ? categoryMatch.params.category : null;
+  const showDashboard = pathname === PATHS.dashboard || pathname.startsWith(`${PATHS.dashboard}/`);
+  const showUserPanel = pathname === PATHS.profile;
+  const showAdminPanel = pathname === PATHS.admin;
+  const isAuthRoute = pathname === PATHS.login || pathname === PATHS.register;
+  const authMode = pathname === PATHS.register ? 'register' : 'login';
+  const loginRedirectRef = useRef(false); // true وقتی ورود همین الان موفق شده و خودمان مسیر بعدی را تعیین می‌کنیم
+
+  // فهرست آثار (از بک‌اند) و اثری که با لینک مستقیم باز شده
+  const [allItems, setAllItems] = useState([]);
+  const [itemsLoading, setItemsLoading] = useState(true);
+  const [itemsError, setItemsError] = useState("");
+  const [routeBook, setRouteBook] = useState(null);
+  const [bookLookup, setBookLookup] = useState('idle'); // idle | loading | notfound | error
+  const selectedBook = bookId
+    ? (allItems.find((i) => i.id === bookId) || (routeBook && routeBook.id === bookId ? routeBook : null))
+    : null;
+  // فاز ۴: پیکربندی عمومی قیمت و ریز قیمت هر نوع سفارش (فقط نمایشی؛ مبلغ نهایی را بک‌اند محاسبه می‌کند)
+  const orderQuotes = useOrderQuotes(selectedBook);
+  const digitalActive = orderQuotes.typeOf('digital')?.isActive !== false;
+  const printActive = orderQuotes.typeOf('print')?.isActive !== false;
+
+  const openBook = (item) => navigate(PATHS.publication(item.id));
+  // «بازگشت»: اگر صفحه‌ی قبلی داخل همین سایت است به آن برمی‌گردد، وگرنه به مسیر جایگزین می‌رود
+  const goBackOr = (fallback) => {
+    if (location.key !== 'default') navigate(-1);
+    else navigate(fallback, { replace: true });
+  };
 
   // --- پنل مدیریت (فقط ادمین) ---
   const [adminUsers, setAdminUsers] = useState([]);
   const [adminUsersLoading, setAdminUsersLoading] = useState(false);
+  const [adminCoverFilter, setAdminCoverFilter] = useState(false); // فقط آثار بدون کاور
+  const [adminCoverBusyId, setAdminCoverBusyId] = useState(null);
+  const [adminCoverError, setAdminCoverError] = useState("");
   const [adminUsersError, setAdminUsersError] = useState("");
   const [adminActionId, setAdminActionId] = useState(null); // id کاربری که الان روش عملیات در حال انجام است
 
@@ -177,16 +206,30 @@ export default function App() {
   const [resetPassword, setResetPassword] = useState("");
   const [authNotice, setAuthNotice] = useState("");
 
-  // وقتی صفحه لود می‌شه، اگه توکن ذخیره‌شده‌ای هست، نشست کاربر رو بازیابی کن
+  // وقتی صفحه لود می‌شود (یا رفرش می‌شود)، نشست کاربر از کوکی httpOnly بازیابی می‌شود.
+  // فقط پاسخ ۴۰۱/۴۰۳ یعنی «واردشده نیست»؛ خطای شبکه یا ۵xx (مثلاً بیدار شدن سرویس رایگان Render) چند بار دوباره تلاش می‌شود
+  // تا رفرش کاربر واردشده را بی‌دلیل بیرون نیندازد.
   useEffect(() => {
     localStorage.removeItem(LEGACY_TOKEN_KEY); // توکن قدیمی را از مرورگر پاک کن
-    apiRequest('/api/auth/me')
-      .then((data) => {
-        setAuthToken(SESSION_MARK);
-        setCurrentUser(data.user);
-      })
-      .catch(() => { /* واردشده نیست */ })
-      .finally(() => setCheckingSession(false));
+    let cancelled = false;
+    const delays = [0, 1500, 4000, 8000];
+    (async () => {
+      for (let i = 0; i < delays.length; i += 1) {
+        if (delays[i]) await new Promise((r) => setTimeout(r, delays[i]));
+        if (cancelled) return;
+        try {
+          const data = await apiRequest('/api/auth/me');
+          if (cancelled) return;
+          setAuthToken(SESSION_MARK);
+          setCurrentUser(data.user);
+          break;
+        } catch (err) {
+          if (err.status && err.status < 500) break; // واردشده نیست
+        }
+      }
+      if (!cancelled) setCheckingSession(false);
+    })();
+    return () => { cancelled = true; };
   }, []);
 
   // فرم ثبت اثر جدید در پنل نویسنده
@@ -195,10 +238,6 @@ export default function App() {
   const [newDesc, setNewDesc] = useState("");
   const [newPrice, setNewPrice] = useState("");           // تومان؛ خالی یا ۰ = رایگان
   const [newPrintPrice, setNewPrintPrice] = useState(""); // تومان؛ خالی = نسخه‌ی چاپی ندارد
-
-  const [allItems, setAllItems] = useState([]);
-  const [itemsLoading, setItemsLoading] = useState(true);
-  const [itemsError, setItemsError] = useState("");
 
   // بارگذاری فهرست واقعی آثار از بک‌اند
   useEffect(() => {
@@ -273,7 +312,6 @@ export default function App() {
         body: { value },
       });
       setMyRating(data.myRating);
-      setSelectedBook(data.item);
       setAllItems((prev) => prev.map((i) => (i.id === data.item.id ? data.item : i)));
     } catch (err) {
       setRatingError(err.message || "ثبت امتیاز ناموفق بود.");
@@ -283,8 +321,7 @@ export default function App() {
   };
 
   // --- صفحه‌ی «درباره ما» و پروفایل نویسنده ---
-  const [showAboutPage, setShowAboutPage] = useState(false);
-  const [showAuthorPage, setShowAuthorPage] = useState(false);
+  const [authorNotFound, setAuthorNotFound] = useState(false);
   const [authorProfile, setAuthorProfile] = useState(null); // {author, items}
   const [authorProfileLoading, setAuthorProfileLoading] = useState(false);
   const [authorProfileError, setAuthorProfileError] = useState("");
@@ -292,40 +329,15 @@ export default function App() {
   const [bioSaving, setBioSaving] = useState(false);
   const [bioMessage, setBioMessage] = useState("");
 
-  const goHome = () => {
-    setSelectedBook(null);
-    setActiveCategory(null);
-    setShowDashboard(false);
-    setShowUserPanel(false);
-    setShowAdminPanel(false);
-    setShowAboutPage(false);
-    setShowAuthorPage(false);
-    setSearchResults(null);
-    setSearchQuery("");
-  };
+  const goHome = () => navigate(PATHS.home);
 
   // کلیک روی لوگو/اسم سایت: صفحه‌ی «درباره ما»
-  const openAbout = () => {
-    goHome();
-    setShowAboutPage(true);
-  };
+  const openAbout = () => navigate(PATHS.about);
 
   // کلیک روی اسم یک نویسنده: صفحه‌ی پروفایل او
-  const openAuthorProfile = async (ownerId) => {
+  const openAuthorProfile = (ownerId) => {
     if (!ownerId) return;
-    goHome();
-    setShowAuthorPage(true);
-    setAuthorProfile(null);
-    setAuthorProfileError("");
-    setAuthorProfileLoading(true);
-    try {
-      const data = await apiRequest(`/api/authors/${ownerId}`);
-      setAuthorProfile(data);
-    } catch (err) {
-      setAuthorProfileError(err.message || "دریافت پروفایل نویسنده با مشکل مواجه شد.");
-    } finally {
-      setAuthorProfileLoading(false);
-    }
+    navigate(PATHS.author(ownerId));
   };
 
   const handleSaveBio = async () => {
@@ -349,55 +361,46 @@ export default function App() {
       .catch(() => {});
   }, [showDashboard, currentUser]);
 
-  const handleSearchSubmit = async (e) => {
+  const handleSearchSubmit = (e) => {
     e.preventDefault();
     const query = searchQuery.trim();
     if (!query) return;
-    setSelectedBook(null);
-    setActiveCategory(null);
-    setShowDashboard(false);
-    setSearchLoading(true);
-    setSearchError("");
-    try {
-      const data = await apiRequest(`/api/items?q=${encodeURIComponent(query)}`);
-      setSearchResults(data.items);
-    } catch (err) {
-      setSearchError("جستجو با مشکل مواجه شد. دوباره تلاش کنید.");
-      setSearchResults([]);
-    } finally {
-      setSearchLoading(false);
-    }
+    navigate(PATHS.search(query));
   };
 
+  // ورود/ثبت‌نام مسیر خودش را دارد (/login و /register). دکمه‌ی Back مرورگر پنجره را می‌بندد و به صفحه‌ی قبلی برمی‌گردد.
   const openAuth = (mode) => {
     setAuthError("");
     setAuthNotice("");
-    setAuthMode(mode);
     setAuthStep('credentials');
     setOtpCode("");
     setOtpMessage("");
-    setShowAuthModal(true);
+    navigate(mode === 'register' ? PATHS.register : PATHS.login, {
+      state: { from: location.pathname + location.search, popOnDone: true },
+    });
+  };
+
+  const switchAuthMode = (mode) => navigate(mode === 'register' ? PATHS.register : PATHS.login, { replace: true, state: location.state });
+
+  // بستن پنجره یا پایان موفق ورود: برگشت به صفحه‌ای که کاربر از آن آمده بود
+  const leaveAuthRoute = () => {
+    const st = location.state;
+    if (st && st.popOnDone) navigate(-1);
+    else navigate(safeInternalPath(st && st.from), { replace: true });
   };
 
   // بسته به نقش کاربر، دکمه‌ی پنل یا به داشبورد نویسنده می‌ره یا پنل کاربری ساده
   const openDashboard = () => {
-    goHome();
     if (!currentUser) {
       openAuth('login');
       return;
     }
-    if (currentUser.role === 'author' || currentUser.role === 'admin') {
-      setShowDashboard(true);
-    } else {
-      setShowUserPanel(true);
-    }
+    navigate(isAuthorRole(currentUser) ? PATHS.dashboard : PATHS.profile);
   };
 
   const openAdminPanel = () => {
-    goHome();
-    if (!currentUser || currentUser.role !== 'admin') return;
-    setShowAdminPanel(true);
-    fetchAdminUsers();
+    if (!isAdminRole(currentUser)) return;
+    navigate(PATHS.admin);
   };
 
   const fetchAdminUsers = async () => {
@@ -492,7 +495,7 @@ export default function App() {
         // حساب تا تأیید ایمیل فعال نیست؛ صفحه‌ی کد تأیید همان صفحه‌ی مرحله‌ی دوم ورود است
         setOtpEmail(data.email);
         setOtpCode("");
-        setAuthMode('login');
+        switchAuthMode('login');
         setAuthStep('otp');
         setOtpMessage(`برای تأیید ایمیل، کد شش‌رقمی ارسال‌شده به ${data.email} را وارد کنید.`);
         setAuthName(""); setAuthPassword("");
@@ -538,10 +541,11 @@ export default function App() {
         method: 'POST',
         body: { email: otpEmail, code: otpCode.trim() },
       });
+      loginRedirectRef.current = true;
       setAuthToken(SESSION_MARK);
       setCurrentUser(data.user);
-      setShowAuthModal(false);
       setAuthEmail(""); setAuthPassword(""); setOtpCode(""); setAuthStep('credentials');
+      leaveAuthRoute();
     } catch (err) {
       setAuthError(err.message || "کد تأیید نامعتبر است.");
     } finally {
@@ -627,13 +631,18 @@ export default function App() {
     apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => { /* حتی اگر شبکه قطع بود، از state خارج می‌شویم */ });
     setAuthToken(null);
     setCurrentUser(null);
-    goHome();
+    navigate(PATHS.home, { replace: true });
   };
 
   const [itemPublishing, setItemPublishing] = useState(false);
   const [itemPublishError, setItemPublishError] = useState("");
   const [newPdfFile, setNewPdfFile] = useState(null);
   const [newAudioFile, setNewAudioFile] = useState(null);
+  // فاز ۵: تصویر کاور (آپلود جدا از ذخیره‌ی اطلاعات اثر؛ شکست آپلود هیچ‌کدام از فیلدهای فرم را پاک نمی‌کند)
+  const [newCoverFile, setNewCoverFile] = useState(null);
+  const [removeCover, setRemoveCover] = useState(false);
+  const [coverUploading, setCoverUploading] = useState(false);
+  const [coverError, setCoverError] = useState("");
 
   // آپلود فایل‌های PDF/صوتی برای یک اثر که تازه ساخته شده
   async function uploadItemFiles(itemId, pdfFile, audioFile) {
@@ -653,6 +662,43 @@ export default function App() {
     return data.item;
   }
 
+  // آپلود تصویر کاور (multipart). بک‌اند محتوای واقعی تصویر و مالکیت را دوباره بررسی می‌کند.
+  async function uploadItemCover(itemId, file) {
+    const formData = new FormData();
+    formData.append('cover', file);
+    let res;
+    try {
+      res = await fetch(`${API_BASE_URL}/api/items/${itemId}/cover`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'anketnevis' },
+        body: formData,
+      });
+    } catch (_) {
+      throw new Error('ارتباط با سرور برقرار نشد.');
+    }
+    let data = null;
+    try { data = await res.json(); } catch (_) { /* بدنه‌ی خالی */ }
+    if (!res.ok) throw new Error((data && data.error) || 'خطا در آپلود تصویر');
+    return data.item;
+  }
+
+  // اعمال تغییر کاور بعد از ذخیره‌ی اطلاعات اثر. خطا پرتاب نمی‌شود: { item, error? }
+  async function applyCoverChange(itemId, current) {
+    if (!newCoverFile && !removeCover) return { item: current };
+    setCoverUploading(true);
+    try {
+      if (newCoverFile) return { item: await uploadItemCover(itemId, newCoverFile) };
+      const data = await apiRequest(`/api/items/${itemId}/cover`, { method: 'DELETE' });
+      return { item: data.item };
+    } catch (err) {
+      const what = newCoverFile ? 'آپلود تصویر' : 'حذف تصویر';
+      return { item: current, error: `اطلاعات اثر ذخیره شد، اما ${what} ناموفق بود: ${err.message || 'خطای ناشناخته'}` };
+    } finally {
+      setCoverUploading(false);
+    }
+  }
+
   const [editingItem, setEditingItem] = useState(null); // اگر مقدار داشته باشد، فرم در حالت «ویرایش» است
   const [deletingItemId, setDeletingItemId] = useState(null);
 
@@ -668,19 +714,21 @@ export default function App() {
   const [shipName, setShipName] = useState("");
   const [shipAddress, setShipAddress] = useState("");
   const [shipPhone, setShipPhone] = useState("");
+  const [shipPostalCode, setShipPostalCode] = useState("");
+  const [postalTouched, setPostalTouched] = useState(false);
   const [printOrders, setPrintOrders] = useState([]);
   const [printOrdersLoading, setPrintOrdersLoading] = useState(false);
   const [shippedBusyId, setShippedBusyId] = useState(null);
 
   // کاربر بعد از پرداخت به آدرس /?payment=ok&order=..&kind=..&item=.. برمی‌گردد
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams(location.search);
     const state = params.get('payment');
     if (!state) return;
     setPaymentNotice({ type: state, kind: params.get('kind') });
     const itemId = Number(params.get('item'));
     if (state === 'ok' && itemId) setPendingOpenItemId(itemId);
-    window.history.replaceState({}, '', window.location.pathname);
+    navigate({ pathname: location.pathname, search: '' }, { replace: true });
   }, []);
 
   const loadPurchases = async (token) => {
@@ -699,7 +747,7 @@ export default function App() {
   useEffect(() => {
     if (!pendingOpenItemId || itemsLoading) return;
     const item = allItems.find((i) => i.id === pendingOpenItemId);
-    if (item) setSelectedBook(item);
+    if (item) navigate(PATHS.publication(item.id), { replace: true });
     setPendingOpenItemId(null);
   }, [pendingOpenItemId, itemsLoading, allItems]);
 
@@ -786,20 +834,31 @@ export default function App() {
     setCheckoutBusy(true);
     setCheckoutError("");
     try {
+      // expectedAmount فقط برای «مقایسه» با مبلغ محاسبه‌شده‌ی بک‌اند است؛ هیچ‌وقت مبلغ پرداخت را تعیین نمی‌کند
+      const expected = orderQuotes.quotes[kind]?.total;
       const data = await apiRequest('/api/payments/checkout', {
         method: 'POST',
-        body: { itemId: item.id, kind, shipping },
+        body: { itemId: item.id, kind, shipping, ...(expected != null ? { expectedAmount: expected } : {}) },
       });
       window.location.href = data.paymentUrl; // انتقال به صفحه‌ی پرداخت زرین‌پال
     } catch (err) {
-      setCheckoutError(err.message || 'شروع پرداخت ناموفق بود.');
+      if (err.status === 409 && err.data?.code === 'PRICE_CHANGED') {
+        orderQuotes.refresh(); // قیمت جدید را دوباره می‌گیریم تا کاربر قبل از پرداخت ببیند
+        setCheckoutError('قیمت این سفارش تغییر کرده است. مبلغ جدید را در «جزئیات قیمت» بررسی کنید و دوباره تلاش کنید.');
+      } else {
+        setCheckoutError(err.message || 'شروع پرداخت ناموفق بود.');
+      }
       setCheckoutBusy(false);
     }
   };
 
+  // کد پستی جدا از آدرس است. فقط قالب ۱۰ رقمی بررسی می‌شود (نه تأیید رسمی آدرس)؛ بک‌اند دوباره بررسی می‌کند.
+  const postalCheck = validatePostalCode(shipPostalCode);
   const handlePrintCheckout = (e) => {
     e.preventDefault();
-    startCheckout(selectedBook, 'print', { name: shipName, address: shipAddress, phone: shipPhone });
+    setPostalTouched(true);
+    if (!postalCheck.ok) return;
+    startCheckout(selectedBook, 'print', { name: shipName, address: shipAddress, phone: shipPhone, postalCode: postalCheck.value });
   };
 
   const handleToggleShipped = async (order) => {
@@ -820,8 +879,7 @@ export default function App() {
   const openPurchasedItem = (purchase) => {
     const item = allItems.find((i) => i.id === purchase.itemId);
     if (!item) { window.alert('این اثر دیگر در سایت موجود نیست.'); return; }
-    goHome();
-    setSelectedBook(item);
+    navigate(PATHS.publication(item.id));
   };
 
   const inputCls = `w-full p-3 rounded-xl border outline-none text-sm ${darkMode ? 'bg-stone-950 border-stone-800 focus:border-rose-600' : 'bg-stone-50 border-stone-300 focus:border-rose-600'}`;
@@ -846,7 +904,9 @@ export default function App() {
                 <p className="text-xs text-stone-500 mt-1">
                   {p.kind === 'print' ? 'نسخه‌ی چاپی' : 'نسخه‌ی دیجیتال'} · {formatToman(p.amount)}
                   {p.refId ? ` · کد رهگیری ${p.refId}` : ''}
+                  {p.kind === 'print' && p.shipPostalCode ? ` · کد پستی ${p.shipPostalCode}` : ''}
                 </p>
+                <Link to={PATHS.order(p.id)} className="text-xs brand-text font-bold hover:underline mt-1 inline-block">پیگیری سفارش</Link>
               </div>
               {p.kind === 'print' && (
                 <span className={`text-xs font-semibold px-3 py-1 rounded-lg shrink-0 ${p.shipped ? 'bg-emerald-500/10 text-emerald-500' : 'bg-amber-500/10 text-amber-500'}`}>
@@ -869,28 +929,19 @@ export default function App() {
     setNewCategory("books");
     setNewPdfFile(null);
     setNewAudioFile(null);
+    setNewCoverFile(null);
+    setRemoveCover(false);
+    setCoverError("");
     setItemPublishError("");
   };
 
-  // ورود به حالت ویرایش: فرم داشبورد با اطلاعات اثر پر می‌شود
-  const startEditItem = (item) => {
-    goHome();
-    setShowDashboard(true);
-    setEditingItem(item);
-    setNewTitle(item.title);
-    setNewCategory(item.category);
-    setNewDesc(item.desc || "");
-    setNewPrice(item.price > 0 ? String(item.price) : "");
-    setNewPrintPrice(item.printPrice != null ? String(item.printPrice) : "");
-    setNewPdfFile(null);
-    setNewAudioFile(null);
-    setItemPublishError("");
-  };
+  // ورود به حالت ویرایش: به مسیر ویرایش می‌رود؛ فرم از روی آدرس با اطلاعات اثر پر می‌شود (effect پایین)
+  const startEditItem = (item) => navigate(PATHS.publicationEdit(item.id));
 
   // به‌روزرسانی یک اثر در همه‌ی فهرست‌هایی که ممکن است در حافظه باشند
   const replaceItemEverywhere = (item) => {
     setAllItems((prev) => prev.map((i) => (i.id === item.id ? item : i)));
-    setSelectedBook((prev) => (prev && prev.id === item.id ? item : prev));
+    setRouteBook((prev) => (prev && prev.id === item.id ? item : prev));
     setSearchResults((prev) => (prev ? prev.map((i) => (i.id === item.id ? item : i)) : prev));
   };
 
@@ -917,8 +968,19 @@ export default function App() {
         if (newPdfFile || newAudioFile) {
           finalItem = await uploadItemFiles(editingItem.id, newPdfFile, newAudioFile);
         }
+        const coverResult = await applyCoverChange(editingItem.id, finalItem);
+        finalItem = coverResult.item;
         replaceItemEverywhere(finalItem);
+        if (coverResult.error) {
+          // اطلاعات ذخیره شد؛ فرم باز می‌ماند تا فایل تصویر دوباره (بدون انتخاب مجدد بقیه‌ی فیلدها) فرستاده شود
+          setEditingItem(finalItem);
+          setNewPdfFile(null);
+          setNewAudioFile(null);
+          setCoverError(coverResult.error);
+          return;
+        }
         resetItemForm();
+        navigate(PATHS.dashboard, { replace: true });
         return;
       }
 
@@ -928,8 +990,18 @@ export default function App() {
       if (newPdfFile || newAudioFile) {
         finalItem = await uploadItemFiles(data.item.id, newPdfFile, newAudioFile);
       }
+      const coverResult = await applyCoverChange(data.item.id, finalItem);
+      finalItem = coverResult.item;
       setAllItems((prev) => [finalItem, ...prev]);
+      if (coverResult.error) {
+        // اثر ساخته شد؛ به حالت ویرایش همان اثر می‌رویم تا تلاش دوباره، اثر تکراری نسازد و فیلدهای فرم حفظ شوند
+        setEditingItem(finalItem);
+        setCoverError(coverResult.error);
+        navigate(PATHS.publicationEdit(finalItem.id), { replace: true });
+        return;
+      }
       resetItemForm();
+      if (pathname !== PATHS.dashboard) navigate(PATHS.dashboard, { replace: true });
     } catch (err) {
       setItemPublishError(err.message || "مشکلی در ذخیره‌ی اثر پیش آمد. دوباره تلاش کنید.");
     } finally {
@@ -943,7 +1015,8 @@ export default function App() {
     try {
       await apiRequest(`/api/items/${item.id}`, { method: 'DELETE' });
       setAllItems((prev) => prev.filter((i) => i.id !== item.id));
-      setSelectedBook((prev) => (prev && prev.id === item.id ? null : prev));
+      setRouteBook((prev) => (prev && prev.id === item.id ? null : prev));
+      if (bookId === item.id) navigate(PATHS.home, { replace: true });
       setSearchResults((prev) => (prev ? prev.filter((i) => i.id !== item.id) : prev));
       setAuthorProfile((prev) => (prev ? { ...prev, items: prev.items.filter((i) => i.id !== item.id) } : prev));
       if (editingItem && editingItem.id === item.id) resetItemForm();
@@ -955,6 +1028,94 @@ export default function App() {
   };
 
   // صفحه‌ی مخفی ساخت حساب ادمین — فقط وقتی آدرس شامل ?admin_setup=... باشه نمایش داده می‌شه
+  // ----- effectهای مربوط به مسیریابی (همه باید قبل از return زودهنگام صفحه‌ی ادمین باشند) -----
+  // با رفتن به صفحه‌ی جدید (نه با Back/Forward) به بالای صفحه برگرد
+  useEffect(() => {
+    if (navType !== 'POP') { try { window.scrollTo(0, 0); } catch (_) { /* محیط تست */ } }
+  }, [pathname]);
+
+  // کاربری که قبلاً وارد شده و مستقیم /login یا /register را باز می‌کند به صفحه‌ی اصلی می‌رود
+  useEffect(() => { if (!isAuthRoute) loginRedirectRef.current = false; }, [isAuthRoute]);
+  useEffect(() => {
+    if (isAuthRoute && currentUser && !checkingSession && !loginRedirectRef.current) navigate(PATHS.home, { replace: true });
+  }, [isAuthRoute, currentUser, checkingSession]);
+
+  // لینک مستقیم به یک اثر که هنوز در فهرست بارگذاری‌شده نیست
+  useEffect(() => {
+    if (!bookId || itemsLoading) return undefined;
+    if (allItems.some((i) => i.id === bookId)) { setBookLookup('idle'); return undefined; }
+    let cancelled = false;
+    setBookLookup('loading');
+    apiRequest(`/api/items/${bookId}`)
+      .then((d) => { if (!cancelled) { setRouteBook(d.item); setBookLookup('idle'); } })
+      .catch((err) => { if (!cancelled) setBookLookup(err.status === 404 ? 'notfound' : 'error'); });
+    return () => { cancelled = true; };
+  }, [bookId, itemsLoading, allItems]);
+
+  // پروفایل نویسنده از روی آدرس /authors/:id
+  const onAuthorRoute = !!authorMatch;
+  useEffect(() => {
+    if (!onAuthorRoute) return undefined;
+    setAuthorProfile(null);
+    setAuthorProfileError("");
+    setAuthorNotFound(false);
+    if (!authorId) { setAuthorNotFound(true); setAuthorProfileLoading(false); return undefined; }
+    let cancelled = false;
+    setAuthorProfileLoading(true);
+    apiRequest(`/api/authors/${authorId}`)
+      .then((data) => { if (!cancelled) setAuthorProfile(data); })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err.status === 404) setAuthorNotFound(true);
+        else setAuthorProfileError(err.message || "دریافت پروفایل نویسنده با مشکل مواجه شد.");
+      })
+      .finally(() => { if (!cancelled) setAuthorProfileLoading(false); });
+    return () => { cancelled = true; };
+  }, [authorId, onAuthorRoute]);
+
+  // نتایج جستجو از روی آدرس /search?q=...
+  const searchParam = pathname === '/search' ? (new URLSearchParams(location.search).get('q') || '').trim() : null;
+  useEffect(() => {
+    if (searchParam === null) { setSearchResults(null); return undefined; }
+    setSearchQuery(searchParam);
+    if (!searchParam) { setSearchResults([]); return undefined; }
+    let cancelled = false;
+    setSearchLoading(true);
+    setSearchError("");
+    apiRequest(`/api/items?q=${encodeURIComponent(searchParam)}`)
+      .then((data) => { if (!cancelled) setSearchResults(data.items); })
+      .catch(() => { if (!cancelled) { setSearchError("جستجو با مشکل مواجه شد. دوباره تلاش کنید."); setSearchResults([]); } })
+      .finally(() => { if (!cancelled) setSearchLoading(false); });
+    return () => { cancelled = true; };
+  }, [searchParam]);
+
+  // فهرست کاربران وقتی ادمین وارد /admin می‌شود
+  useEffect(() => {
+    if (showAdminPanel && isAdminRole(currentUser)) fetchAdminUsers();
+  }, [showAdminPanel, currentUser?.id]);
+
+  // فرم ثبت/ویرایش اثر از روی آدرس: /dashboard/publications/new یا /dashboard/publications/:id/edit
+  useEffect(() => {
+    if (editId) {
+      const item = allItems.find((i) => i.id === editId);
+      if (!item || item.ownerId !== currentUser?.id || editingItem?.id === item.id) return;
+      setEditingItem(item);
+      setNewTitle(item.title);
+      setNewDesc(item.description || "");
+      setNewPrice(String(item.price ?? ""));
+      setNewPrintPrice(item.printPrice != null ? String(item.printPrice) : "");
+      setNewCategory(item.category);
+      setNewPdfFile(null);
+      setNewAudioFile(null);
+      setNewCoverFile(null);
+      setRemoveCover(false);
+      setCoverError("");
+      setItemPublishError("");
+    } else if (editingItem) {
+      resetItemForm();
+    }
+  }, [editId, allItems, currentUser?.id]);
+
   if (isAdminSetupPage) {
     return (
       <div
@@ -1042,164 +1203,16 @@ export default function App() {
     );
   }
 
-  return (
-    <div
-      className={`min-h-screen transition-colors duration-300 ${darkMode ? 'bg-[#150c0e] text-stone-100' : 'bg-[#FAF6F2] text-stone-900'}`}
-      dir="rtl"
-      style={{
-        '--brand-primary': '#C81E2C',
-        '--brand-primary-dark': '#8f1420',
-        fontFamily: "'Vazirmatn', system-ui, sans-serif"
-      }}
-    >
-      <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700;800;900&display=swap');
-        .brand-text { color: var(--brand-primary); }
-        .brand-bg { background-color: var(--brand-primary); }
-        .brand-border { border-color: var(--brand-primary); }
-        .spine-card { position: relative; overflow: hidden; }
-        .spine-card::before {
-          content: '';
-          position: absolute;
-          top: 0; right: 0; bottom: 0;
-          width: 5px;
-          background: var(--brand-primary);
-          opacity: 0.85;
-        }
-      `}</style>
-
-      {paymentNotice && (
-        <div className="fixed bottom-4 inset-x-4 md:inset-x-auto md:right-6 md:w-96 z-50">
-          <div className={`p-4 rounded-2xl border shadow-2xl flex items-start gap-3 text-sm ${
-            paymentNotice.type === 'ok'
-              ? (darkMode ? 'bg-emerald-950 border-emerald-800 text-emerald-200' : 'bg-emerald-50 border-emerald-200 text-emerald-900')
-              : (darkMode ? 'bg-red-950 border-red-900 text-red-200' : 'bg-red-50 border-red-200 text-red-900')
-          }`}>
-            {paymentNotice.type === 'ok' ? <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" /> : <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />}
-            <p className="flex-1 leading-7">
-              {paymentNotice.type === 'ok'
-                ? (paymentNotice.kind === 'print'
-                    ? 'پرداخت با موفقیت انجام شد و سفارش نسخه‌ی چاپی شما ثبت شد. وضعیت ارسال را در «خریدهای من» می‌بینید.'
-                    : 'پرداخت با موفقیت انجام شد. نسخه‌ی دیجیتال اثر برای شما باز شد.')
-                : paymentNotice.type === 'error'
-                  ? 'تأیید پرداخت با مشکل مواجه شد. اگر مبلغی از حساب شما کسر شده، چند دقیقه بعد صفحه را رفرش کنید یا با پشتیبانی تماس بگیرید.'
-                  : 'پرداخت انجام نشد یا لغو شد. مبلغی از حساب شما کسر نشده است.'}
-            </p>
-            <button onClick={() => setPaymentNotice(null)} aria-label="بستن"><X className="w-4 h-4" /></button>
-          </div>
-        </div>
-      )}
-
-      {/* هدر سایت */}
-      <header className={`p-4 md:px-12 border-b ${darkMode ? 'border-stone-900 bg-[#150c0e]/90' : 'border-stone-200 bg-white/90'} backdrop-blur sticky top-0 z-40 flex justify-between items-center shadow-md`}>
-        <div className="flex items-center gap-3 cursor-pointer" onClick={openAbout}>
-          <Logo size={38} />
-          <div className="flex flex-col leading-tight">
-            <span className="text-xl font-black brand-text">آنکت‌نویس</span>
-            <span className={`text-[10px] tracking-wide ${darkMode ? 'text-stone-500' : 'text-stone-400'}`}>خانه‌ی کتاب، صدا و اندیشه</span>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-3 md:gap-4">
-          <button
-            onClick={openDashboard}
-            className={`hidden sm:flex items-center gap-2 text-xs md:text-sm px-4 py-2.5 rounded-xl font-semibold border transition ${
-              showDashboard || showUserPanel
-                ? 'brand-bg text-white brand-border'
-                : darkMode
-                  ? 'border-stone-800 bg-stone-900/80 hover:bg-stone-900 text-stone-200'
-                  : 'border-stone-300 bg-stone-100 hover:bg-stone-200 text-stone-700'
-            }`}
-          >
-            <LayoutDashboard className="w-4 h-4 brand-text" />
-            <span>{currentUser && currentUser.role !== 'author' && currentUser.role !== 'admin' ? 'پنل کاربری' : 'پنل نویسندگان'}</span>
-          </button>
-
-          {currentUser?.role === 'admin' && (
-            <button
-              onClick={openAdminPanel}
-              className={`hidden sm:flex items-center gap-2 text-xs md:text-sm px-4 py-2.5 rounded-xl font-semibold border transition ${
-                showAdminPanel
-                  ? 'brand-bg text-white brand-border'
-                  : darkMode
-                    ? 'border-stone-800 bg-stone-900/80 hover:bg-stone-900 text-stone-200'
-                    : 'border-stone-300 bg-stone-100 hover:bg-stone-200 text-stone-700'
-              }`}
-            >
-              <Shield className="w-4 h-4 brand-text" />
-              <span>پنل مدیریت</span>
-            </button>
-          )}
-
-          <button
-            onClick={() => setDarkMode(!darkMode)}
-            aria-label={darkMode ? 'تغییر به حالت روشن' : 'تغییر به حالت تیره'}
-            className={`p-2.5 rounded-xl border transition ${darkMode ? 'border-stone-800 bg-stone-900 text-amber-400' : 'border-stone-300 bg-stone-100 text-stone-700'}`}
-          >
-            {darkMode ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
-          </button>
-
-          {checkingSession ? (
-            <div className="w-9 h-9 rounded-xl border border-stone-800/50 flex items-center justify-center">
-              <Loader2 className="w-4 h-4 animate-spin text-stone-500" />
-            </div>
-          ) : currentUser ? (
-            <div className="flex items-center gap-2">
-              <div className={`hidden md:flex flex-col items-end leading-tight text-xs ${darkMode ? 'text-stone-300' : 'text-stone-700'}`}>
-                <span className="font-bold">{currentUser.name}</span>
-                <span className="text-stone-500">{currentUser.email}</span>
-              </div>
-              <button
-                onClick={handleLogout}
-                className={`flex items-center gap-2 text-xs md:text-sm px-3 md:px-4 py-2.5 rounded-xl font-semibold border transition ${darkMode ? 'border-stone-800 bg-stone-900/80 hover:bg-stone-900 text-stone-200' : 'border-stone-300 bg-stone-100 hover:bg-stone-200 text-stone-700'}`}
-              >
-                <LogOut className="w-4 h-4" />
-                <span className="hidden sm:inline">خروج</span>
-              </button>
-            </div>
-          ) : (
-            <button
-              onClick={() => openAuth('login')}
-              className="brand-bg text-white text-xs md:text-sm px-4 md:px-5 py-2.5 rounded-xl font-semibold hover:opacity-90 transition"
-            >
-              ورود / ثبت‌نام
-            </button>
-          )}
-        </div>
-      </header>
-
-      {/* منوی سریع موبایل: دکمه‌های پنل در هدر زیر عرض sm پنهان‌اند، پس برای کاربر واردشده اینجا هم هست */}
-      {currentUser && (
-        <nav aria-label="منوی سریع" className={`sm:hidden flex gap-2 px-4 py-2 border-b ${darkMode ? 'border-stone-900' : 'border-stone-200'}`}>
-          <button
-            onClick={openDashboard}
-            className={`flex-1 flex items-center justify-center gap-2 text-xs px-3 py-2.5 rounded-xl font-semibold border transition ${darkMode ? 'border-stone-800 bg-stone-900/80 text-stone-200' : 'border-stone-300 bg-stone-100 text-stone-700'}`}
-          >
-            <LayoutDashboard className="w-4 h-4 brand-text" />
-            <span>{currentUser.role !== 'author' && currentUser.role !== 'admin' ? 'پنل کاربری' : 'پنل نویسندگان'}</span>
-          </button>
-          {currentUser.role === 'admin' && (
-            <button
-              onClick={openAdminPanel}
-              className={`flex-1 flex items-center justify-center gap-2 text-xs px-3 py-2.5 rounded-xl font-semibold border transition ${darkMode ? 'border-stone-800 bg-stone-900/80 text-stone-200' : 'border-stone-300 bg-stone-100 text-stone-700'}`}
-            >
-              <Shield className="w-4 h-4 brand-text" />
-              <span>پنل مدیریت</span>
-            </button>
-          )}
-        </nav>
-      )}
-
-      {/* صفحه‌ی «درباره ما» */}
-      {showAboutPage ? (
+  // ----- صفحه‌ها: هر تابع فقط وقتی مسیرش فعال است اجرا می‌شود (از طریق <Lazy> در Routes) -----
+  const renderAboutPage = () => (
         <main className="max-w-3xl mx-auto p-4 md:p-8">
-          <button
-            onClick={goHome}
+          <Link
+            to={PATHS.home}
             className="flex items-center gap-2 text-sm brand-text font-bold mb-6 hover:underline"
           >
             <ArrowLeft className="w-4 h-4 rotate-180" />
             بازگشت به صفحه اصلی
-          </button>
+          </Link>
 
           <div className={`p-6 md:p-10 rounded-3xl border ${darkMode ? 'bg-stone-900/60 border-stone-800' : 'bg-white border-stone-200 shadow-sm'}`}>
             <div className="flex flex-col items-center text-center mb-8">
@@ -1224,18 +1237,19 @@ export default function App() {
             </div>
           </div>
         </main>
+  );
 
-      ) : showAuthorPage ? (
-
-        /* پروفایل نویسنده */
+  const renderAuthorPage = () => {
+    if (authorNotFound) return <NotFoundPage darkMode={darkMode} message="این نویسنده پیدا نشد." />;
+    return (
         <main className="max-w-5xl mx-auto p-4 md:p-8">
-          <button
-            onClick={goHome}
+          <Link
+            to={PATHS.home}
             className="flex items-center gap-2 text-sm brand-text font-bold mb-6 hover:underline"
           >
             <ArrowLeft className="w-4 h-4 rotate-180" />
             بازگشت به صفحه اصلی
-          </button>
+          </Link>
 
           {authorProfileLoading ? (
             <div className="flex items-center justify-center gap-2 py-20 text-stone-500 text-sm">
@@ -1276,13 +1290,11 @@ export default function App() {
                   {authorProfile.items.map((item) => (
                     <div
                       key={item.id}
-                      onClick={() => { setShowAuthorPage(false); setSelectedBook(item); }}
+                      onClick={() => openBook(item)}
                       className={`spine-card rounded-3xl p-5 border cursor-pointer transition duration-300 hover:-translate-y-1 hover:shadow-xl ${darkMode ? 'bg-stone-900/80 border-stone-800 hover:border-rose-700' : 'bg-white border-stone-200 hover:border-rose-400'}`}
                     >
-                      <div className={`h-40 rounded-2xl bg-gradient-to-tr ${item.coverBg} mb-4 flex items-center justify-center text-white font-bold shadow-inner`}>
-                        کاور اثر
-                      </div>
-                      <h3 className="font-bold text-lg mb-1">{item.title}</h3>
+                      <CoverImage item={item} className="h-40 rounded-2xl mb-4 font-bold shadow-inner" />
+                      <h3 className="font-bold text-lg mb-1"><Link to={PATHS.publication(item.id)} onClick={(e) => e.stopPropagation()}>{item.title}</Link></h3>
                       <span className="text-xs px-3 py-1 rounded-full bg-rose-600/10 brand-text font-medium border border-rose-600/20">
                         {item.type}
                       </span>
@@ -1293,19 +1305,23 @@ export default function App() {
             </>
           ) : null}
         </main>
+    );
+  };
 
-      ) : showAdminPanel ? (
+  const renderAdminPanel = () => (
         <main className="max-w-5xl mx-auto p-4 md:p-8">
-          <button
-            onClick={goHome}
+          <Link
+            to={PATHS.home}
             className="flex items-center gap-2 text-sm brand-text font-bold mb-6 hover:underline"
           >
             <ArrowLeft className="w-4 h-4 rotate-180" />
             بازگشت به صفحه اصلی
-          </button>
+          </Link>
 
           <h1 className="text-3xl font-black mb-2 border-r-4 brand-border pr-3">پنل مدیریت</h1>
           <p className={`text-sm mb-8 ${darkMode ? 'text-stone-400' : 'text-stone-600'}`}>مدیریت کاربران: بلاک، حذف و تغییر نقش</p>
+          <Link to={PATHS.adminOrders} className="inline-block brand-bg text-white text-sm font-bold px-5 py-2.5 rounded-xl mb-8 hover:opacity-90" data-testid="admin-orders-link">مدیریت سفارش‌ها</Link>
+          <Link to={PATHS.adminPricing} className="inline-block brand-bg text-white text-sm font-bold px-5 py-2.5 rounded-xl mb-8 mr-2 hover:opacity-90" data-testid="admin-pricing-link">مدیریت انواع سفارش و قیمت‌ها</Link>
 
           {adminUsersError && (
             <div className="flex items-center gap-2 text-sm text-red-500 bg-red-500/10 px-4 py-3 rounded-xl mb-6">
@@ -1313,6 +1329,55 @@ export default function App() {
               <span>{adminUsersError}</span>
             </div>
           )}
+
+          <section data-testid="admin-covers" className="mb-10">
+            <h2 className="text-xl font-black mb-1 border-r-4 brand-border pr-3">کاور آثر</h2>
+            <p className={`text-sm mb-4 ${darkMode ? 'text-stone-400' : 'text-stone-600'}`}>
+              {allItems.filter((i) => !i.hasCover).length.toLocaleString('fa-IR')} اثر از {allItems.length.toLocaleString('fa-IR')} اثر بدون تصویر کاور است. ادمین فقط می‌تواند تصویر نامناسب را حذف کند؛ آپلود با صاحب اثر است.
+            </p>
+            <label className="flex items-center gap-2 text-sm mb-4 cursor-pointer w-fit">
+              <input type="checkbox" data-testid="admin-covers-missing-only" checked={adminCoverFilter} onChange={(e) => setAdminCoverFilter(e.target.checked)} />
+              فقط آثار بدون کاور
+            </label>
+            {adminCoverError && (
+              <div className="flex items-center gap-2 text-sm text-red-500 bg-red-500/10 px-4 py-3 rounded-xl mb-4">
+                <AlertCircle className="w-4 h-4 shrink-0" /><span>{adminCoverError}</span>
+              </div>
+            )}
+            <div className="space-y-2 max-h-96 overflow-y-auto">
+              {allItems.filter((i) => !adminCoverFilter || !i.hasCover).map((i) => (
+                <div key={i.id} data-testid={`admin-cover-row-${i.id}`} className={`p-3 rounded-2xl border flex items-center justify-between gap-3 ${darkMode ? 'bg-stone-900/60 border-stone-800' : 'bg-white border-stone-200 shadow-sm'}`}>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <CoverImage item={i} label={false} className="w-12 h-16 rounded-lg shrink-0" />
+                    <div className="min-w-0">
+                      <Link to={PATHS.publication(i.id)} className="font-bold text-sm hover:underline truncate block">{i.title}</Link>
+                      <span className="text-xs text-stone-500">{i.author} · {i.hasCover ? 'دارای کاور' : 'بدون کاور'}</span>
+                    </div>
+                  </div>
+                  {i.hasCover && (
+                    <button
+                      type="button"
+                      disabled={adminCoverBusyId === i.id}
+                      data-testid={`admin-cover-remove-${i.id}`}
+                      onClick={async () => {
+                        if (!window.confirm(`تصویر کاور «${i.title}» حذف شود؟`)) return;
+                        setAdminCoverBusyId(i.id); setAdminCoverError("");
+                        try {
+                          const data = await apiRequest(`/api/items/${i.id}/cover`, { method: 'DELETE' });
+                          replaceItemEverywhere(data.item);
+                        } catch (err) {
+                          setAdminCoverError(err.message || 'حذف تصویر ناموفق بود.');
+                        } finally { setAdminCoverBusyId(null); }
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs border border-red-500/40 text-red-500 hover:bg-red-500/10 disabled:opacity-60 shrink-0"
+                    >
+                      {adminCoverBusyId === i.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />} حذف کاور
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
 
           {adminUsersLoading ? (
             <div className="flex items-center justify-center gap-2 py-20 text-stone-500 text-sm">
@@ -1379,18 +1444,17 @@ export default function App() {
             </div>
           )}
         </main>
+  );
 
-      ) : showUserPanel ? (
-
-        /* پنل کاربری ساده (برای خواننده‌ها) */
+  const renderUserPanel = () => (
         <main className="max-w-2xl mx-auto p-4 md:p-8">
-          <button
-            onClick={goHome}
+          <Link
+            to={PATHS.home}
             className="flex items-center gap-2 text-sm brand-text font-bold mb-6 hover:underline"
           >
             <ArrowLeft className="w-4 h-4 rotate-180" />
             بازگشت به صفحه اصلی
-          </button>
+          </Link>
 
           <div className={`p-6 md:p-8 rounded-3xl border ${darkMode ? 'bg-stone-900/60 border-stone-800' : 'bg-white border-stone-200 shadow-sm'}`}>
             <div className="flex items-center gap-4 mb-6">
@@ -1403,27 +1467,49 @@ export default function App() {
               </div>
             </div>
 
-            <div className={`p-4 rounded-2xl border text-sm flex items-start gap-3 ${darkMode ? 'bg-rose-950/20 border-rose-900/40 text-rose-300' : 'bg-rose-50 border-rose-100 text-rose-800'}`}>
-              <Users className="w-5 h-5 shrink-0 mt-0.5" />
-              <span>شما به‌عنوان «خواننده» ثبت شده‌اید. برای انتشار کتاب یا مقاله، حساب شما باید توسط مدیریت سایت به «نویسنده» تبدیل بشه.</span>
-            </div>
+            {currentUser?.role === 'reader' && (
+              <div className={`p-4 rounded-2xl border text-sm flex items-start gap-3 ${darkMode ? 'bg-rose-950/20 border-rose-900/40 text-rose-300' : 'bg-rose-50 border-rose-100 text-rose-800'}`}>
+                <Users className="w-5 h-5 shrink-0 mt-0.5" />
+                <span>شما به‌عنوان «خواننده» ثبت شده‌اید. برای انتشار کتاب یا مقاله، حساب شما باید توسط مدیریت سایت به «نویسنده» تبدیل بشه.</span>
+              </div>
+            )}
           </div>
 
           {purchasesSection}
         </main>
+  );
 
-      ) : (
+  // سفارش‌های من: همان بخش «خریدهای من» که قبلاً داخل پنل‌ها بود، حالا با آدرس مستقل
+  const renderMyOrdersPage = () => (
+    <main className="max-w-2xl mx-auto p-4 md:p-8" data-testid="my-orders-page">
+      <Link to={PATHS.home} className="flex items-center gap-2 text-sm brand-text font-bold mb-6 hover:underline">
+        <ArrowLeft className="w-4 h-4 rotate-180" />
+        بازگشت به صفحه اصلی
+      </Link>
+      <h1 className="text-2xl font-black border-r-4 brand-border pr-3">سفارش‌های من</h1>
+      {purchasesSection}
+    </main>
+  );
 
-      /* ۱. پنل نویسنده */
-      showDashboard ? (
+  const renderDashboard = () => {
+    // آدرس ویرایش: فقط صاحب اثر می‌تواند آن را ویرایش کند
+    if (editMatch) {
+      if (!editId) return <NotFoundPage darkMode={darkMode} message="این اثر پیدا نشد." />;
+      if (itemsLoading) return <main className="max-w-5xl mx-auto p-4 md:p-8"><div className="flex items-center justify-center gap-2 py-24 text-stone-500 text-sm" role="status"><Loader2 className="w-5 h-5 animate-spin" /><span>در حال بارگذاری...</span></div></main>;
+      const target = allItems.find((i) => i.id === editId);
+      if (!target || target.ownerId !== currentUser?.id) {
+        return <NotFoundPage darkMode={darkMode} message="اثری با این مشخصات برای ویرایش در حساب شما پیدا نشد." />;
+      }
+    }
+    return (
         <main className="max-w-5xl mx-auto p-4 md:p-8">
-          <button
-            onClick={goHome}
+          <Link
+            to={PATHS.home}
             className="flex items-center gap-2 text-sm brand-text font-bold mb-6 hover:underline"
           >
             <ArrowLeft className="w-4 h-4 rotate-180" />
             بازگشت به صفحه اصلی
-          </button>
+          </Link>
 
           <div className="flex justify-between items-center mb-8">
             <div>
@@ -1517,6 +1603,17 @@ export default function App() {
                   </div>
                 </div>
 
+                <CoverUploader
+                  file={newCoverFile}
+                  onFile={(f) => { setNewCoverFile(f); setCoverError(""); }}
+                  existing={editingItem}
+                  removed={removeCover}
+                  onRemovedChange={setRemoveCover}
+                  uploading={coverUploading}
+                  error={coverError}
+                  darkMode={darkMode}
+                />
+
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <label className={`p-5 rounded-2xl border-2 border-dashed text-center cursor-pointer block transition ${darkMode ? 'border-stone-800 bg-stone-950/40 hover:border-rose-700' : 'border-stone-300 bg-stone-50 hover:border-rose-400'}`}>
                     <Upload className="w-7 h-7 brand-text mx-auto mb-2 opacity-70" />
@@ -1566,7 +1663,7 @@ export default function App() {
                   className="w-full py-3.5 brand-bg text-white rounded-xl font-bold hover:opacity-90 transition flex items-center justify-center gap-2 disabled:opacity-70"
                 >
                   {itemPublishing && <Loader2 className="w-4 h-4 animate-spin" />}
-                  {editingItem ? 'ذخیره‌ی تغییرات' : 'انتشار نهایی اثر'}
+                  {coverUploading ? 'در حال آپلود تصویر…' : editingItem ? 'ذخیره‌ی تغییرات' : 'انتشار نهایی اثر'}
                 </button>
                 {editingItem && (
                   <button
@@ -1644,9 +1741,9 @@ export default function App() {
                     className={`p-4 rounded-2xl border flex flex-col md:flex-row md:items-center justify-between gap-3 ${editingItem?.id === item.id ? 'border-rose-600' : darkMode ? 'bg-stone-900/60 border-stone-800' : 'bg-white border-stone-200 shadow-sm'}`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <div className={`w-12 h-12 rounded-xl bg-gradient-to-tr ${item.coverBg} shrink-0`} />
+                      <CoverImage item={item} label={false} className="w-12 h-12 rounded-xl shrink-0" />
                       <div className="min-w-0">
-                        <button onClick={() => setSelectedBook(item)} className="font-bold text-sm hover:underline truncate block max-w-full text-right">{item.title}</button>
+                        <button onClick={() => openBook(item)} className="font-bold text-sm hover:underline truncate block max-w-full text-right">{item.title}</button>
                         <span className="text-xs text-stone-500">{item.type} · {item.price > 0 ? formatToman(item.price) : 'رایگان'}{item.printPrice != null ? ` · چاپی ${formatToman(item.printPrice)}` : ''} · {item.ratingCount > 0 ? `امتیاز ${item.rating.toFixed(1)} از ${item.ratingCount} نفر` : 'بدون امتیاز'}</span>
                       </div>
                     </div>
@@ -1694,6 +1791,7 @@ export default function App() {
                         <p className="font-bold">{o.title} <span className="text-xs font-normal text-stone-500">· {formatToman(o.amount)}</span></p>
                         <p><span className="text-stone-500">گیرنده:</span> {o.shipName} · <span dir="ltr">{o.shipPhone}</span></p>
                         <p className="break-words"><span className="text-stone-500">آدرس:</span> {o.shipAddress}</p>
+                        <p><span className="text-stone-500">کد پستی:</span> <span dir="ltr" data-testid="order-postal-code">{o.shipPostalCode || 'ثبت نشده'}</span></p>
                         <p className="text-xs text-stone-500">
                           خریدار: {o.buyerName || '—'}{o.buyerEmail ? ` (${o.buyerEmail})` : ''} · کد رهگیری پرداخت: {o.refId || '—'}
                           {o.paidAt ? ` · ${new Date(o.paidAt).toLocaleDateString('fa-IR')}` : ''}
@@ -1716,11 +1814,19 @@ export default function App() {
 
           {purchasesSection}
         </main>
-      ) : selectedBook ? (
+    );
+  };
 
+  const renderBookPage = () => {
+    if (!selectedBook) {
+      if (!bookId || bookLookup === 'notfound') return <NotFoundPage darkMode={darkMode} message="این اثر پیدا نشد یا حذف شده است." />;
+      if (bookLookup === 'error') return <main className="max-w-5xl mx-auto p-4 md:p-8 text-sm text-red-500">دریافت اثر ناموفق بود. دوباره تلاش کنید.</main>;
+      return <main className="max-w-5xl mx-auto p-4 md:p-8"><div className="flex items-center justify-center gap-2 py-24 text-stone-500 text-sm" role="status"><Loader2 className="w-5 h-5 animate-spin" /><span>در حال بارگذاری...</span></div></main>;
+    }
+    return (
         <main className="max-w-5xl mx-auto p-4 md:p-8">
           <button
-            onClick={() => setSelectedBook(null)}
+            onClick={() => goBackOr(PATHS.libraryCategory(selectedBook.category))}
             className="flex items-center gap-2 text-sm brand-text font-bold mb-6 hover:underline"
           >
             <ArrowLeft className="w-4 h-4 rotate-180" />
@@ -1729,9 +1835,7 @@ export default function App() {
 
           <div className={`p-6 md:p-8 rounded-3xl border mb-8 spine-card ${darkMode ? 'bg-stone-900/60 border-stone-800' : 'bg-white border-stone-200 shadow-sm'}`}>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
-              <div className={`h-72 rounded-2xl bg-gradient-to-tr ${selectedBook.coverBg} flex items-center justify-center text-white font-black text-2xl shadow-xl`}>
-                کاور اثر
-              </div>
+              <CoverImage item={selectedBook} eager className="h-72 rounded-2xl font-black text-2xl shadow-xl" />
 
               <div className="md:col-span-2 flex flex-col justify-between">
                 <div>
@@ -1825,6 +1929,8 @@ export default function App() {
                               <CheckCircle2 className="w-4 h-4 shrink-0" />
                               <span>نسخه‌ی دیجیتال برای شما باز است</span>
                             </div>
+                          ) : !digitalActive ? (
+                            <div className="flex-1 text-xs text-amber-600 bg-amber-500/10 px-3 py-2.5 rounded-xl" data-testid="digital-inactive-notice">خرید نسخه‌ی دیجیتال فعلاً غیرفعال است.</div>
                           ) : (
                             <button
                               onClick={() => startCheckout(selectedBook, 'digital')}
@@ -1832,26 +1938,69 @@ export default function App() {
                               className="flex-1 py-2.5 px-3 brand-bg text-white rounded-xl text-sm font-bold hover:opacity-90 transition flex items-center justify-center gap-2 disabled:opacity-70"
                             >
                               {checkoutBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <CreditCard className="w-4 h-4" />}
-                              خرید نسخه‌ی دیجیتال · {formatToman(selectedBook.price)}
+                              خرید نسخه‌ی دیجیتال · {formatToman(orderQuotes.quotes.digital?.total ?? selectedBook.price)}
                             </button>
                           )
                         )}
-                        {selectedBook.printPrice != null && (
+                        {selectedBook.printPrice != null && !printActive && (
+                          <div className="flex-1 text-xs text-amber-600 bg-amber-500/10 px-3 py-2.5 rounded-xl" data-testid="print-inactive-notice">سفارش نسخه‌ی چاپی فعلاً غیرفعال است.</div>
+                        )}
+                        {selectedBook.printPrice != null && printActive && (
                           <button
                             onClick={() => { if (!currentUser) { openAuth('login'); return; } setShowPrintForm((v) => !v); }}
                             className={`flex-1 py-2.5 px-3 rounded-xl text-sm font-bold border transition flex items-center justify-center gap-2 ${darkMode ? 'border-stone-700 hover:bg-stone-800' : 'border-stone-300 hover:bg-stone-100'}`}
                           >
                             <Package className="w-4 h-4" />
-                            سفارش نسخه‌ی چاپی · {formatToman(selectedBook.printPrice)}
+                            سفارش نسخه‌ی چاپی · {formatToman(orderQuotes.quotes.print?.total ?? selectedBook.printPrice)}
                           </button>
                         )}
                       </div>
 
-                      {showPrintForm && selectedBook.printPrice != null && (
+                      {selectedBook.price > 0 && digitalActive && !userCanOpenFiles(selectedBook) && (
+                        <PriceBreakdown quote={orderQuotes.quotes.digital} darkMode={darkMode} title="جزئیات قیمت · نسخه‌ی دیجیتال" />
+                      )}
+
+                      {showPrintForm && selectedBook.printPrice != null && printActive && (
                         <form onSubmit={handlePrintCheckout} className="mt-4 space-y-3">
                           <input type="text" placeholder="نام و نام خانوادگی گیرنده" value={shipName} onChange={(e) => setShipName(e.target.value)} className={inputCls} required />
                           <input type="tel" dir="ltr" placeholder="شماره تماس (مثلاً 09121234567)" value={shipPhone} onChange={(e) => setShipPhone(e.target.value)} className={`${inputCls} text-right`} required />
-                          <textarea rows="3" placeholder="آدرس کامل: استان، شهر، خیابان، پلاک و کد پستی" value={shipAddress} onChange={(e) => setShipAddress(e.target.value)} className={inputCls} required></textarea>
+                          <textarea rows="3" placeholder="آدرس کامل: استان، شهر، خیابان و پلاک" value={shipAddress} onChange={(e) => setShipAddress(e.target.value)} className={inputCls} required></textarea>
+                          <div>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              dir="ltr"
+                              autoComplete="postal-code"
+                              maxLength={20}
+                              placeholder="کد پستی ۱۰ رقمی (مثلاً 1234567890)"
+                              value={shipPostalCode}
+                              onChange={(e) => setShipPostalCode(toEnglishDigits(e.target.value))}
+                              onBlur={() => setPostalTouched(true)}
+                              aria-required="true"
+                              aria-invalid={(postalTouched || shipPostalCode !== '') && !postalCheck.ok}
+                              aria-describedby="postal-code-hint"
+                              data-testid="postal-code-input"
+                              className={`${inputCls} text-right ${(postalTouched || shipPostalCode !== '') && !postalCheck.ok ? '!border-red-500' : ''}`}
+                            />
+                            <p
+                              id="postal-code-hint"
+                              data-testid="postal-code-hint"
+                              role={(postalTouched || shipPostalCode !== '') && !postalCheck.ok ? 'alert' : undefined}
+                              className={`text-[11px] mt-1 ${
+                                (postalTouched || shipPostalCode !== '') && !postalCheck.ok
+                                  ? 'text-red-500'
+                                  : postalCheck.ok ? 'text-emerald-500' : 'text-stone-500'
+                              }`}
+                            >
+                              {(postalTouched || shipPostalCode !== '') && !postalCheck.ok
+                                ? postalCheck.error
+                                : postalCheck.ok
+                                  ? 'قالب کد پستی درست است.'
+                                  : 'کد پستی را جدا از آدرس و به‌صورت ۱۰ رقم وارد کنید.'}
+                            </p>
+                            <p className="text-[10px] mt-0.5 text-stone-500">فقط قالب کد پستی بررسی می‌شود؛ صحت آدرس از طریق پست استعلام نمی‌شود.</p>
+                          </div>
+                          <PriceBreakdown quote={orderQuotes.quotes.print} darkMode={darkMode} title="جزئیات قیمت · نسخه‌ی چاپی" />
                           <button
                             type="submit"
                             disabled={checkoutBusy}
@@ -2000,16 +2149,20 @@ export default function App() {
             )}
           </div>
         </main>
-      ) : activeCategory ? (
+    );
+  };
 
+  const renderLibraryPage = () => {
+    if (!activeCategory) return <NotFoundPage darkMode={darkMode} message="این بخش از کتابخانه وجود ندارد." />;
+    return (
         <main className="max-w-6xl mx-auto p-4 md:p-8">
-          <button
-            onClick={goHome}
+          <Link
+            to={PATHS.home}
             className="flex items-center gap-2 text-sm brand-text font-bold mb-6 hover:underline"
           >
             <ArrowLeft className="w-4 h-4 rotate-180" />
             بازگشت به صفحه اصلی
-          </button>
+          </Link>
 
           <div className="flex justify-between items-center mb-8">
             <div>
@@ -2055,16 +2208,14 @@ export default function App() {
               .map((item) => (
                 <div
                   key={item.id}
-                  onClick={() => setSelectedBook(item)}
+                  onClick={() => openBook(item)}
                   className={`spine-card rounded-3xl p-5 border cursor-pointer transition duration-300 hover:-translate-y-1 hover:shadow-xl ${darkMode ? 'bg-stone-900/80 border-stone-800 hover:border-rose-700' : 'bg-white border-stone-200 hover:border-rose-400'}`}
                 >
-                  <div className={`h-48 rounded-2xl bg-gradient-to-tr ${item.coverBg} mb-5 flex items-center justify-center text-white font-bold text-lg shadow-inner`}>
-                    کاور اثر
-                  </div>
+                  <CoverImage item={item} className="h-48 rounded-2xl mb-5 font-bold text-lg shadow-inner" />
 
                   <div className="flex justify-between items-start mb-2">
                     <div>
-                      <h3 className="font-bold text-lg">{item.title}</h3>
+                      <h3 className="font-bold text-lg"><Link to={PATHS.publication(item.id)} onClick={(e) => e.stopPropagation()}>{item.title}</Link></h3>
                       <span className={`inline-block mt-1 text-[11px] font-bold px-2 py-0.5 rounded-lg ${item.price > 0 ? 'bg-rose-500/10 text-rose-500' : 'bg-emerald-500/10 text-emerald-500'}`}>
                         {item.price > 0 ? formatToman(item.price) : 'رایگان'}
                       </span>
@@ -2100,17 +2251,20 @@ export default function App() {
           </>
           )}
         </main>
-      ) : searchResults !== null ? (
+    );
+  };
 
-        /* نتایج جستجو */
+  const renderSearchPage = () => {
+    if (searchResults === null) return <main className="max-w-5xl mx-auto p-4 md:p-8"><div className="flex items-center justify-center gap-2 py-24 text-stone-500 text-sm" role="status"><Loader2 className="w-5 h-5 animate-spin" /><span>در حال بارگذاری...</span></div></main>;
+    return (
         <main className="max-w-6xl mx-auto p-4 md:p-8">
-          <button
-            onClick={goHome}
+          <Link
+            to={PATHS.home}
             className="flex items-center gap-2 text-sm brand-text font-bold mb-6 hover:underline"
           >
             <ArrowLeft className="w-4 h-4 rotate-180" />
             بازگشت به صفحه اصلی
-          </button>
+          </Link>
 
           <h1 className="text-2xl md:text-3xl font-black mb-8 border-r-4 brand-border pr-4">
             نتایج جستجو برای «{searchQuery}»
@@ -2134,15 +2288,13 @@ export default function App() {
               {searchResults.slice(0, listLimit).map((item) => (
                 <div
                   key={item.id}
-                  onClick={() => { setSelectedBook(item); setSearchResults(null); }}
+                  onClick={() => openBook(item)}
                   className={`spine-card rounded-3xl p-5 border cursor-pointer transition duration-300 hover:-translate-y-1 hover:shadow-xl ${darkMode ? 'bg-stone-900/80 border-stone-800 hover:border-rose-700' : 'bg-white border-stone-200 hover:border-rose-400'}`}
                 >
-                  <div className={`h-48 rounded-2xl bg-gradient-to-tr ${item.coverBg} mb-5 flex items-center justify-center text-white font-bold text-lg shadow-inner`}>
-                    کاور اثر
-                  </div>
+                  <CoverImage item={item} className="h-48 rounded-2xl mb-5 font-bold text-lg shadow-inner" />
                   <div className="flex justify-between items-start mb-2">
                     <div>
-                      <h3 className="font-bold text-lg">{item.title}</h3>
+                      <h3 className="font-bold text-lg"><Link to={PATHS.publication(item.id)} onClick={(e) => e.stopPropagation()}>{item.title}</Link></h3>
                       <span className={`inline-block mt-1 text-[11px] font-bold px-2 py-0.5 rounded-lg ${item.price > 0 ? 'bg-rose-500/10 text-rose-500' : 'bg-emerald-500/10 text-emerald-500'}`}>
                         {item.price > 0 ? formatToman(item.price) : 'رایگان'}
                       </span>
@@ -2176,8 +2328,10 @@ export default function App() {
             </>
           )}
         </main>
-      ) : (
+    );
+  };
 
+  const renderHomePage = () => (
         <main>
           <section className="min-h-[calc(100vh-88px)] flex flex-col justify-center p-4 md:px-12 text-center max-w-4xl mx-auto">
             <div className="flex justify-center mb-6">
@@ -2202,7 +2356,7 @@ export default function App() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-3xl mx-auto text-right w-full">
 
               <div
-                onClick={() => setActiveCategory('books')}
+                onClick={() => navigate(PATHS.libraryCategory('books'))}
                 className={`p-6 rounded-3xl border transition duration-300 hover:-translate-y-1 group cursor-pointer ${darkMode ? 'bg-gradient-to-br from-rose-950/40 to-stone-900 border-rose-900/50 hover:border-rose-600' : 'bg-white border-rose-100 shadow-md hover:border-rose-400'}`}
               >
                 <div className="flex items-center justify-between mb-4">
@@ -2216,7 +2370,7 @@ export default function App() {
               </div>
 
               <div
-                onClick={() => setActiveCategory('articles')}
+                onClick={() => navigate(PATHS.libraryCategory('articles'))}
                 className={`p-6 rounded-3xl border transition duration-300 hover:-translate-y-1 group cursor-pointer ${darkMode ? 'bg-gradient-to-br from-stone-800/60 to-stone-900 border-stone-700/50 hover:border-stone-500' : 'bg-white border-stone-200 shadow-md hover:border-stone-400'}`}
               >
                 <div className="flex items-center justify-between mb-4">
@@ -2240,16 +2394,14 @@ export default function App() {
                 {allItems.slice(0, 3).map((item) => (
                   <div
                     key={item.id}
-                    onClick={() => setSelectedBook(item)}
+                    onClick={() => openBook(item)}
                     className={`spine-card rounded-3xl p-5 border cursor-pointer transition duration-300 hover:-translate-y-1 hover:shadow-xl ${darkMode ? 'bg-stone-900/80 border-stone-800 hover:border-rose-700' : 'bg-white border-stone-200 hover:border-rose-400'}`}
                   >
-                    <div className={`h-48 rounded-2xl bg-gradient-to-tr ${item.coverBg} mb-5 flex items-center justify-center text-white font-bold text-lg shadow-inner`}>
-                      کاور اثر
-                    </div>
+                    <CoverImage item={item} className="h-48 rounded-2xl mb-5 font-bold text-lg shadow-inner" />
 
                     <div className="flex justify-between items-start mb-2">
                       <div>
-                      <h3 className="font-bold text-lg">{item.title}</h3>
+                      <h3 className="font-bold text-lg"><Link to={PATHS.publication(item.id)} onClick={(e) => e.stopPropagation()}>{item.title}</Link></h3>
                       <span className={`inline-block mt-1 text-[11px] font-bold px-2 py-0.5 rounded-lg ${item.price > 0 ? 'bg-rose-500/10 text-rose-500' : 'bg-emerald-500/10 text-emerald-500'}`}>
                         {item.price > 0 ? formatToman(item.price) : 'رایگان'}
                       </span>
@@ -2305,19 +2457,218 @@ export default function App() {
             </div>
 
             <footer className={`mt-16 py-6 text-center text-xs border-t ${darkMode ? 'border-stone-900 text-stone-500' : 'border-stone-200 text-stone-400'}`}>
+              <span className="flex justify-center gap-4 mb-2">
+                <Link to={PATHS.about} className="hover:underline">درباره ما</Link>
+                <Link to={PATHS.pricing} className="hover:underline">انواع سفارش و قیمت‌ها</Link>
+              </span>
               تمامی حقوق برای پلتفرم «آنکت‌نویس» محفوظ است © ۱۴۰۵
             </footer>
           </section>
         </main>
-      ))}
+  );
+
+  return (
+    <div
+      className={`min-h-screen transition-colors duration-300 ${darkMode ? 'bg-[#150c0e] text-stone-100' : 'bg-[#FAF6F2] text-stone-900'}`}
+      dir="rtl"
+      style={{
+        '--brand-primary': '#C81E2C',
+        '--brand-primary-dark': '#8f1420',
+        fontFamily: "'Vazirmatn', system-ui, sans-serif"
+      }}
+    >
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700;800;900&display=swap');
+        .brand-text { color: var(--brand-primary); }
+        .brand-bg { background-color: var(--brand-primary); }
+        .brand-border { border-color: var(--brand-primary); }
+        .spine-card { position: relative; overflow: hidden; }
+        .spine-card::before {
+          content: '';
+          position: absolute;
+          top: 0; right: 0; bottom: 0;
+          width: 5px;
+          background: var(--brand-primary);
+          opacity: 0.85;
+        }
+      `}</style>
+
+      {paymentNotice && (
+        <div className="fixed bottom-4 inset-x-4 md:inset-x-auto md:right-6 md:w-96 z-50">
+          <div className={`p-4 rounded-2xl border shadow-2xl flex items-start gap-3 text-sm ${
+            paymentNotice.type === 'ok'
+              ? (darkMode ? 'bg-emerald-950 border-emerald-800 text-emerald-200' : 'bg-emerald-50 border-emerald-200 text-emerald-900')
+              : (darkMode ? 'bg-red-950 border-red-900 text-red-200' : 'bg-red-50 border-red-200 text-red-900')
+          }`}>
+            {paymentNotice.type === 'ok' ? <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" /> : <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />}
+            <p className="flex-1 leading-7">
+              {paymentNotice.type === 'ok'
+                ? (paymentNotice.kind === 'print'
+                    ? 'پرداخت با موفقیت انجام شد و سفارش نسخه‌ی چاپی شما ثبت شد. وضعیت ارسال را در «خریدهای من» می‌بینید.'
+                    : 'پرداخت با موفقیت انجام شد. نسخه‌ی دیجیتال اثر برای شما باز شد.')
+                : paymentNotice.type === 'error'
+                  ? 'تأیید پرداخت با مشکل مواجه شد. اگر مبلغی از حساب شما کسر شده، چند دقیقه بعد صفحه را رفرش کنید یا با پشتیبانی تماس بگیرید.'
+                  : 'پرداخت انجام نشد یا لغو شد. مبلغی از حساب شما کسر نشده است.'}
+            </p>
+            <button onClick={() => setPaymentNotice(null)} aria-label="بستن"><X className="w-4 h-4" /></button>
+          </div>
+        </div>
+      )}
+
+      {/* هدر سایت */}
+      <header className={`p-4 md:px-12 border-b ${darkMode ? 'border-stone-900 bg-[#150c0e]/90' : 'border-stone-200 bg-white/90'} backdrop-blur sticky top-0 z-40 flex justify-between items-center shadow-md`}>
+        <div className="flex items-center gap-3 md:gap-6">
+          <Link to={PATHS.home} className="flex items-center gap-3" aria-label="آنکت‌نویس — صفحه‌ی اصلی">
+            <Logo size={38} />
+            <div className="flex flex-col leading-tight">
+              <span className="text-xl font-black brand-text">آنکت‌نویس</span>
+              <span className={`text-[10px] tracking-wide ${darkMode ? 'text-stone-500' : 'text-stone-400'}`}>خانه‌ی کتاب، صدا و اندیشه</span>
+            </div>
+          </Link>
+          <SiteNav darkMode={darkMode} />
+        </div>
+
+        <div className="flex items-center gap-3 md:gap-4">
+          <button
+            onClick={openDashboard}
+            className={`hidden sm:flex items-center gap-2 text-xs md:text-sm px-4 py-2.5 rounded-xl font-semibold border transition ${
+              showDashboard || showUserPanel
+                ? 'brand-bg text-white brand-border'
+                : darkMode
+                  ? 'border-stone-800 bg-stone-900/80 hover:bg-stone-900 text-stone-200'
+                  : 'border-stone-300 bg-stone-100 hover:bg-stone-200 text-stone-700'
+            }`}
+          >
+            <LayoutDashboard className="w-4 h-4 brand-text" />
+            <span>{currentUser && currentUser.role !== 'author' && currentUser.role !== 'admin' ? 'پنل کاربری' : 'پنل نویسندگان'}</span>
+          </button>
+
+          {currentUser?.role === 'admin' && (
+            <button
+              onClick={openAdminPanel}
+              className={`hidden sm:flex items-center gap-2 text-xs md:text-sm px-4 py-2.5 rounded-xl font-semibold border transition ${
+                showAdminPanel
+                  ? 'brand-bg text-white brand-border'
+                  : darkMode
+                    ? 'border-stone-800 bg-stone-900/80 hover:bg-stone-900 text-stone-200'
+                    : 'border-stone-300 bg-stone-100 hover:bg-stone-200 text-stone-700'
+              }`}
+            >
+              <Shield className="w-4 h-4 brand-text" />
+              <span>پنل مدیریت</span>
+            </button>
+          )}
+
+          {currentUser && (
+            <Link
+              to={PATHS.myOrders}
+              className={`hidden sm:flex items-center gap-2 text-xs md:text-sm px-4 py-2.5 rounded-xl font-semibold border transition ${
+                pathname === PATHS.myOrders
+                  ? 'brand-bg text-white brand-border'
+                  : darkMode
+                    ? 'border-stone-800 bg-stone-900/80 hover:bg-stone-900 text-stone-200'
+                    : 'border-stone-300 bg-stone-100 hover:bg-stone-200 text-stone-700'
+              }`}
+            >
+              <ShoppingCart className="w-4 h-4 brand-text" />
+              <span>سفارش‌های من</span>
+            </Link>
+          )}
+
+          <button
+            onClick={() => setDarkMode(!darkMode)}
+            aria-label={darkMode ? 'تغییر به حالت روشن' : 'تغییر به حالت تیره'}
+            className={`p-2.5 rounded-xl border transition ${darkMode ? 'border-stone-800 bg-stone-900 text-amber-400' : 'border-stone-300 bg-stone-100 text-stone-700'}`}
+          >
+            {darkMode ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+          </button>
+
+          {checkingSession ? (
+            <div className="w-9 h-9 rounded-xl border border-stone-800/50 flex items-center justify-center">
+              <Loader2 className="w-4 h-4 animate-spin text-stone-500" />
+            </div>
+          ) : currentUser ? (
+            <div className="flex items-center gap-2">
+              <div className={`hidden md:flex flex-col items-end leading-tight text-xs ${darkMode ? 'text-stone-300' : 'text-stone-700'}`}>
+                <span className="font-bold">{currentUser.name}</span>
+                <span className="text-stone-500">{currentUser.email}</span>
+              </div>
+              <button
+                onClick={handleLogout}
+                className={`flex items-center gap-2 text-xs md:text-sm px-3 md:px-4 py-2.5 rounded-xl font-semibold border transition ${darkMode ? 'border-stone-800 bg-stone-900/80 hover:bg-stone-900 text-stone-200' : 'border-stone-300 bg-stone-100 hover:bg-stone-200 text-stone-700'}`}
+              >
+                <LogOut className="w-4 h-4" />
+                <span className="hidden sm:inline">خروج</span>
+              </button>
+            </div>
+          ) : (
+            <button
+              onClick={() => openAuth('login')}
+              className="brand-bg text-white text-xs md:text-sm px-4 md:px-5 py-2.5 rounded-xl font-semibold hover:opacity-90 transition"
+            >
+              ورود / ثبت‌نام
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* منوی سریع موبایل: دکمه‌های پنل در هدر زیر عرض sm پنهان‌اند، پس برای کاربر واردشده اینجا هم هست */}
+      {currentUser && (
+        <nav aria-label="منوی سریع" className={`sm:hidden flex gap-2 px-4 py-2 border-b ${darkMode ? 'border-stone-900' : 'border-stone-200'}`}>
+          <button
+            onClick={openDashboard}
+            className={`flex-1 flex items-center justify-center gap-2 text-xs px-3 py-2.5 rounded-xl font-semibold border transition ${darkMode ? 'border-stone-800 bg-stone-900/80 text-stone-200' : 'border-stone-300 bg-stone-100 text-stone-700'}`}
+          >
+            <LayoutDashboard className="w-4 h-4 brand-text" />
+            <span>{currentUser.role !== 'author' && currentUser.role !== 'admin' ? 'پنل کاربری' : 'پنل نویسندگان'}</span>
+          </button>
+          {currentUser.role === 'admin' && (
+            <button
+              onClick={openAdminPanel}
+              className={`flex-1 flex items-center justify-center gap-2 text-xs px-3 py-2.5 rounded-xl font-semibold border transition ${darkMode ? 'border-stone-800 bg-stone-900/80 text-stone-200' : 'border-stone-300 bg-stone-100 text-stone-700'}`}
+            >
+              <Shield className="w-4 h-4 brand-text" />
+              <span>پنل مدیریت</span>
+            </button>
+          )}
+        </nav>
+      )}
+
+      {/* مسیرها: هر بخش آدرس مخصوص خودش را دارد؛ Back/Forward مرورگر روی تاریخچه‌ی همین مسیرها کار می‌کند */}
+      <Routes>
+        <Route path="/" element={<Lazy render={renderHomePage} />} />
+        <Route path="/about" element={<Lazy render={renderAboutPage} />} />
+        <Route path="/library" element={<Navigate to={PATHS.libraryCategory('books')} replace />} />
+        <Route path="/library/:category" element={<Lazy render={renderLibraryPage} />} />
+        <Route path="/search" element={<Lazy render={renderSearchPage} />} />
+        <Route path="/publications/:id" element={<Lazy render={renderBookPage} />} />
+        <Route path="/authors/:id" element={<Lazy render={renderAuthorPage} />} />
+        <Route path="/login" element={<Lazy render={renderHomePage} />} />
+        <Route path="/register" element={<Lazy render={renderHomePage} />} />
+        <Route path="/pricing" element={<PricingPage darkMode={darkMode} items={allItems} loading={itemsLoading} />} />
+        <Route path="/profile" element={<RequireAuth user={currentUser} checking={checkingSession}><Lazy render={renderUserPanel} /></RequireAuth>} />
+        <Route path="/my-orders" element={<RequireAuth user={currentUser} checking={checkingSession}><MyOrdersPage darkMode={darkMode} /></RequireAuth>} />
+        <Route path="/track" element={<PublicTrackingPage darkMode={darkMode} />} />
+        <Route path="/track/:code" element={<PublicTrackingPage darkMode={darkMode} />} />
+        <Route path="/orders/:id" element={<RequireAuth user={currentUser} checking={checkingSession}><OrderTrackingPage darkMode={darkMode} /></RequireAuth>} />
+        <Route path="/admin/orders" element={<RequireAuth user={currentUser} checking={checkingSession} allow={isAdminRole}><AdminOrdersPage darkMode={darkMode} /></RequireAuth>} />
+        <Route path="/admin/orders/:id" element={<RequireAuth user={currentUser} checking={checkingSession} allow={isAdminRole}><AdminOrdersPage darkMode={darkMode} /></RequireAuth>} />
+        <Route path="/admin/pricing" element={<RequireAuth user={currentUser} checking={checkingSession} allow={isAdminRole}><AdminPricingPage darkMode={darkMode} /></RequireAuth>} />
+        <Route path="/admin" element={<RequireAuth user={currentUser} checking={checkingSession} allow={isAdminRole}><Lazy render={renderAdminPanel} /></RequireAuth>} />
+        <Route path="/dashboard" element={<RequireAuth user={currentUser} checking={checkingSession} allow={isAuthorRole}><Lazy render={renderDashboard} /></RequireAuth>} />
+        <Route path="/dashboard/publications" element={<RequireAuth user={currentUser} checking={checkingSession} allow={isAuthorRole}><Lazy render={renderDashboard} /></RequireAuth>} />
+        <Route path="/dashboard/publications/new" element={<RequireAuth user={currentUser} checking={checkingSession} allow={isAuthorRole}><Lazy render={renderDashboard} /></RequireAuth>} />
+        <Route path="/dashboard/publications/:id/edit" element={<RequireAuth user={currentUser} checking={checkingSession} allow={isAuthorRole}><Lazy render={renderDashboard} /></RequireAuth>} />
+        <Route path="*" element={<NotFoundPage darkMode={darkMode} />} />
+      </Routes>
 
       {/* پاپ‌آپ ورود / ثبت‌نام */}
-      {showAuthModal && (
+      {isAuthRoute && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="ورود یا ثبت‌نام">
           <div className={`w-full max-w-md p-6 rounded-3xl border shadow-2xl relative ${darkMode ? 'bg-stone-900 border-stone-800 text-white' : 'bg-white border-stone-200 text-stone-800'}`}>
 
             <button
-              onClick={() => setShowAuthModal(false)}
+              onClick={leaveAuthRoute}
               aria-label="بستن"
               className="absolute top-5 left-5 p-2 rounded-xl text-stone-400 hover:text-white hover:bg-stone-800 transition"
             >
@@ -2587,14 +2938,14 @@ export default function App() {
                 {authMode === 'login' ? (
                   <p className="text-stone-400">
                     حساب کاربری ندارید؟ {' '}
-                    <button onClick={() => { setAuthMode('register'); setAuthError(""); }} className="brand-text font-bold hover:underline">
+                    <button onClick={() => { switchAuthMode('register'); setAuthError(""); }} className="brand-text font-bold hover:underline">
                       ثبت‌نام کنید
                     </button>
                   </p>
                 ) : (
                   <p className="text-stone-400">
                     قبلاً ثبت‌نام کرده‌اید؟ {' '}
-                    <button onClick={() => { setAuthMode('login'); setAuthError(""); }} className="brand-text font-bold hover:underline">
+                    <button onClick={() => { switchAuthMode('login'); setAuthError(""); }} className="brand-text font-bold hover:underline">
                       وارد شوید
                     </button>
                   </p>

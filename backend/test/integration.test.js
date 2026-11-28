@@ -1,4 +1,6 @@
 // تست یکپارچه‌ی مسیرهای حساس (دسترسی فایل، پرداخت، ورود، آپلود) با دیتابیس ساختگی در حافظه
+// نوع دیتابیس = ساختگی (MOCK)، نه PostgreSQL/Supabase واقعی. BEGIN/COMMIT/ROLLBACK این mock بدون اثرند؛
+// آزمایش rollback و قفل هم‌زمانی (شبیه‌سازی‌شده) در payment-atomicity.test.js است.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -28,12 +30,16 @@ const items = {
   11: { id: 11, owner_id: 1, title: 'پولی', price: 5000, pdf_filename: 'paid.pdf', audio_filename: 'paid.mp3' },
 };
 let orders = [];
-const log = { verifyCalls: 0 };
+let history = [];
+const log = { verifyCalls: 0, lastVerify: null };
 
 const norm = (sql) => sql.replace(/\s+/g, ' ').trim();
+const { handlePricingQuery, createPricingState } = require('./helpers/fakePricingDb');
+const pricingState = createPricingState(); // فاز ۴: جدول‌های order_types/pricing_rules (ساختگی؛ هر دو نوع فعال، بدون مبلغ ثابت)
 const fakePool = {
   async query(sql, params = []) {
     const q = norm(sql);
+    const pr = handlePricingQuery(q, params, pricingState); if (pr) return pr; // فاز ۴
     let m;
     if (/^SELECT id, name, email, role, is_blocked, password_changed_at FROM users WHERE id = \$1/.test(q)) {
       const u = users[params[0]];
@@ -118,24 +124,47 @@ const fakePool = {
       if (o && (!/AND status = 'pending'/.test(q) || o.status === 'pending')) o.status = 'failed';
       return { rows: [], rowCount: 1 };
     }
-    if (/^UPDATE orders SET status = 'paid', ref_id = \$2, paid_at = now\(\) WHERE id = \$1 AND status = 'pending' RETURNING \*/.test(q)) {
+    if (/^UPDATE orders SET status = 'paid', ref_id = \$2, paid_at = now\(\) WHERE id = \$1 AND status IN \('pending', 'failed'\) RETURNING \*/.test(q)) {
       const o = orders.find((x) => x.id === params[0]);
-      if (!o || o.status !== 'pending') return { rows: [], rowCount: 0 };
+      if (!o || !['pending', 'failed'].includes(o.status)) return { rows: [], rowCount: 0 };
       Object.assign(o, { status: 'paid', ref_id: String(params[1]) });
       return { rows: [o], rowCount: 1 };
     }
-    if (/^SELECT DISTINCT email FROM users/.test(q) || /^SELECT name, email FROM users WHERE id = \$1/.test(q)) {
-      return { rows: [], rowCount: 0 };
+    if (/^SELECT status FROM orders WHERE id = \$1/.test(q)) {
+      const o = orders.find((x) => x.id === params[0]);
+      return { rows: o ? [{ status: o.status }] : [], rowCount: o ? 1 : 0 };
     }
+    if (/^SELECT \* FROM orders WHERE id = \$1 FOR UPDATE$/.test(q)) {
+      const o = orders.find((x) => x.id === params[0]);
+      return { rows: o ? [{ ...o }] : [], rowCount: o ? 1 : 0 };
+    }
+    if (/^SELECT to_regclass\('public\.order_status_history'\) AS t$/.test(q)) return { rows: [{ t: 'order_status_history' }], rowCount: 1 };
+    if (/^UPDATE orders SET shipping_status = \$2, fulfillment_status = \$3, updated_at = now\(\) WHERE id = \$1 RETURNING \*/.test(q)) {
+      const o = orders.find((x) => x.id === params[0]);
+      Object.assign(o, { shipping_status: params[1], fulfillment_status: params[2] });
+      return { rows: [{ ...o }], rowCount: 1 };
+    }
+    if (/^INSERT INTO order_status_history \(order_id, field, old_value, new_value, changed_by\) VALUES/.test(q)) {
+      history.push({ order_id: params[0], field: params[1], old_value: params[2], new_value: params[3], changed_by: params[4] });
+      return { rows: [], rowCount: 1 };
+    }
+    if (/^SELECT DISTINCT email FROM users/.test(q)) return { rows: [{ email: 'admin@x.ir' }], rowCount: 1 };
+    if (/^SELECT name, email FROM users WHERE id = \$1/.test(q)) return { rows: [{ name: 'خریدار', email: 'buyer@x.ir' }], rowCount: 1 };
     throw new Error('کوئری پیش‌بینی‌نشده در تست: ' + q);
   },
   on() {},
   end() {},
 };
+// تراکنش (withTransaction) از pool.connect() استفاده می‌کند؛ در این mock BEGIN/COMMIT/ROLLBACK بی‌اثرند
+fakePool.connect = async () => ({
+  query: (sql, params) => (/^(BEGIN|COMMIT|ROLLBACK)$/.test(norm(sql)) ? Promise.resolve({ rows: [], rowCount: 0 }) : fakePool.query(sql, params)),
+  release() {},
+});
 const poolPath = require.resolve('../db/pool');
 require.cache[poolPath] = { id: poolPath, filename: poolPath, loaded: true, exports: fakePool };
 
 const sentMails = [];
+const printMails = [];
 const mailerPath = require.resolve('../utils/mailer');
 require.cache[mailerPath] = {
   id: mailerPath,
@@ -143,11 +172,12 @@ require.cache[mailerPath] = {
   loaded: true,
   exports: {
     sendOtpEmail: async (to, code, purpose) => { sentMails.push({ to, code, purpose }); },
-    sendPrintOrderEmail: async () => {},
+    sendPrintOrderEmail: async (to, order) => { printMails.push({ to, orderId: order.id }); },
   },
 };
 
 const zarinpal = require('../utils/zarinpal');
+const realVerifyPayment = zarinpal.verifyPayment;
 const app = require('../server');
 
 let server;
@@ -248,9 +278,9 @@ test('پخش مستقیم بدون امضا، با امضای جعلی یا من
   assert.strictEqual((await get('/api/items/11/stream/pdf?exp=9999999999&sig=abc')).status, 403);
   assert.strictEqual((await get('/api/items/10/stream/pdf', 1)).status, 403, 'کوکی به‌تنهایی کافی نیست');
   const { createSignedPath } = require('../utils/signedUrl');
-  assert.strictEqual((await get(createSignedPath(11, 'pdf', -5))).status, 403, 'منقضی');
+  assert.strictEqual((await get(createSignedPath(11, 'pdf', { userId: 1, ttlSeconds: -5 }))).status, 403, 'منقضی');
   // امضای اثر ۱۰ روی اثر ۱۱ کار نکند
-  const sig = new URL('http://x' + createSignedPath(10, 'pdf'));
+  const sig = new URL('http://x' + createSignedPath(10, 'pdf', { userId: 1 }));
   assert.strictEqual((await get(`/api/items/11/stream/pdf${sig.search}`)).status, 403);
 });
 
@@ -335,7 +365,7 @@ test('ثبت‌نام: رمز کوتاه‌تر از ۸ کاراکتر رد می
 // ======================= پرداخت =======================
 const callback = (authority, status = 'OK') => fetch(`${base}/api/payments/callback?Authority=${authority}&Status=${status}`, { redirect: 'manual' });
 const newOrder = (over) => {
-  const o = { id: 200 + orders.length, item_id: 11, item_title: 'پولی', seller_id: 1, buyer_id: 2, kind: 'digital', amount: 5000, status: 'pending', authority: 'A' + (orders.length + 1).toString().padStart(35, '0'), ...over };
+  const o = { id: 200 + orders.length, item_id: 11, item_title: 'پولی', seller_id: 1, buyer_id: 2, kind: 'digital', amount: 5000, status: 'pending', fulfillment_status: 'pending', shipping_status: 'not_applicable', authority: 'A' + (orders.length + 1).toString().padStart(35, '0'), ...over };
   orders.push(o);
   return o;
 };
@@ -364,20 +394,293 @@ test('پرداخت هم‌زمان (دو callback همزمان): سفارش فق
   orders = [];
 });
 
-test('Status=NOK یا verify ناموفق: سفارش failed می‌شود و فایل باز نمی‌شود', async () => {
-  const o1 = newOrder({});
-  const r1 = await callback(o1.authority, 'NOK');
-  assert.match(r1.headers.get('location'), /payment=failed/);
-  assert.strictEqual(o1.status, 'failed');
+// ======================= یکپارچگی پرداخت (فاز ۳ – اصلاح نهایی) =======================
+// نکته: همه‌ی این تست‌ها با دیتابیس ساختگی در حافظه و زرین‌پال ساختگی اجرا می‌شوند (نه PostgreSQL و نه درگاه واقعی).
+const stubVerify = (fn) => { zarinpal.verifyPayment = async (args) => { log.verifyCalls += 1; log.lastVerify = args; return fn(args); }; };
 
-  const o2 = newOrder({});
-  zarinpal.verifyPayment = async () => ({ ok: false });
-  const r2 = await callback(o2.authority);
+test('Status=NOK به‌تنهایی سفارش را failed نمی‌کند؛ verify ناموفق هم سفارش را pending نگه می‌دارد و فایل باز نمی‌شود', async () => {
+  const o = newOrder({});
+  stubVerify(() => ({ ok: false, code: -51 }));
+  const r1 = await callback(o.authority, 'NOK');
+  assert.match(r1.headers.get('location'), /payment=failed/); // فقط نمایش به کاربر
+  assert.strictEqual(o.status, 'pending');
+  const r2 = await callback(o.authority, 'OK');
   assert.match(r2.headers.get('location'), /payment=failed/);
-  assert.strictEqual(o2.status, 'failed');
+  assert.strictEqual(o.status, 'pending');
   assert.strictEqual((await get('/api/items/11/file-url/pdf', 2)).status, 403);
   orders = [];
 });
+
+test('NOK و سپس پرداخت موفق با همان authority: verify بعدی سفارش را paid می‌کند', async () => {
+  const o = newOrder({});
+  stubVerify(() => ({ ok: false, code: -51 }));
+  await callback(o.authority, 'NOK');
+  assert.strictEqual(o.status, 'pending');
+  stubVerify(() => ({ ok: true, code: 100, refId: '555' }));
+  const r = await callback(o.authority, 'OK');
+  assert.match(r.headers.get('location'), /payment=ok/);
+  assert.strictEqual(o.status, 'paid');
+  assert.strictEqual(o.ref_id, '555');
+  assert.strictEqual((await get('/api/items/11/file-url/pdf', 2)).status, 200);
+  orders = [];
+});
+
+test('Status=NOK ولی زرین‌پال پرداخت را تأیید کند: پاسخ زرین‌پال تعیین‌کننده است', async () => {
+  const o = newOrder({});
+  stubVerify(() => ({ ok: true, code: 100, refId: '12' }));
+  const r = await callback(o.authority, 'NOK');
+  assert.match(r.headers.get('location'), /payment=ok/);
+  assert.strictEqual(o.status, 'paid');
+  orders = [];
+});
+
+test('callback تکراری موفق: یک verify، یک ایمیل و وضعیت paid دست‌نخورده می‌ماند (حتی با Status=NOK بعدی)', async () => {
+  const o = newOrder({ kind: 'print' });
+  const verifyBefore = log.verifyCalls; const mailsBefore = printMails.length;
+  stubVerify(() => ({ ok: true, code: 100, refId: '901' }));
+  await callback(o.authority);
+  await callback(o.authority);
+  await callback(o.authority, 'NOK');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.strictEqual(log.verifyCalls - verifyBefore, 1);
+  assert.strictEqual(printMails.length - mailsBefore, 1);
+  assert.strictEqual(o.status, 'paid');
+  assert.strictEqual(o.ref_id, '901');
+  orders = [];
+});
+
+test('خطای شبکه یا پاسخ ناقص هنگام verify: نه paid می‌شود نه failed؛ تلاش بعدی موفق می‌شود', async () => {
+  const o = newOrder({});
+  zarinpal.verifyPayment = async () => { throw new Error('ECONNRESET'); };
+  let r = await callback(o.authority);
+  assert.match(r.headers.get('location'), /payment=error/);
+  assert.strictEqual(o.status, 'pending');
+  stubVerify(() => ({ ok: false, inconclusive: true, code: undefined }));
+  r = await callback(o.authority);
+  assert.match(r.headers.get('location'), /payment=error/);
+  assert.strictEqual(o.status, 'pending');
+  stubVerify(() => ({ ok: true, code: 100, refId: '31' }));
+  r = await callback(o.authority);
+  assert.match(r.headers.get('location'), /payment=ok/);
+  assert.strictEqual(o.status, 'paid');
+  orders = [];
+});
+
+test('authority نامعتبر (خالی، تکراری، بلند، حاوی نویسه‌ی خطرناک): بدون verify و بدون تغییر سفارش', async () => {
+  const o = newOrder({});
+  const before = log.verifyCalls;
+  const urls = [
+    `${base}/api/payments/callback?Status=OK`,
+    `${base}/api/payments/callback?Authority=${o.authority}&Authority=${o.authority}&Status=OK`,
+    `${base}/api/payments/callback?Authority=A${'1'.repeat(100)}&Status=OK`,
+    `${base}/api/payments/callback?Authority=${encodeURIComponent("A1'; DROP TABLE orders;--")}&Status=OK`,
+    `${base}/api/payments/callback?Authority[]=x&Status=OK`,
+  ];
+  for (const u of urls) {
+    const r = await fetch(u, { redirect: 'manual' });
+    assert.match(r.headers.get('location'), /payment=failed/, u);
+  }
+  assert.strictEqual(log.verifyCalls, before);
+  assert.strictEqual(o.status, 'pending');
+  orders = [];
+});
+
+test('مبلغ: همیشه مبلغ ذخیره‌شده‌ی سفارش به زرین‌پال می‌رود (نه Amount آدرس)؛ عدم‌تطابق (کد -۵۰) سفارش را paid نمی‌کند', async () => {
+  const o = newOrder({ amount: 5000 });
+  stubVerify(({ amountToman }) => (amountToman === 5000 ? { ok: false, code: -50 } : { ok: true, code: 100, refId: '1' }));
+  const r = await fetch(`${base}/api/payments/callback?Authority=${o.authority}&Status=OK&Amount=1&amount=1`, { redirect: 'manual' });
+  assert.strictEqual(log.lastVerify.amountToman, 5000);
+  assert.strictEqual(log.lastVerify.authority, o.authority);
+  assert.match(r.headers.get('location'), /payment=failed/);
+  assert.strictEqual(o.status, 'pending');
+  assert.strictEqual(o.ref_id, undefined);
+  orders = [];
+});
+
+test('verifyPayment واقعی (با fetch ساختگی): مبلغ تومان ×۱۰ می‌شود، 100/101 موفق‌اند و پاسخ بدون کد inconclusive است', async () => {
+  const realVerify = realVerifyPayment;
+  const realFetch = global.fetch; const sent = [];
+  const reply = (body) => { global.fetch = async (url, opts) => { sent.push({ url, body: JSON.parse(opts.body) }); return { json: async () => body }; }; };
+  try {
+    // توجه: fetch سراسری فقط داخل این تست عوض می‌شود و در انتها برمی‌گردد
+    reply({ data: { code: 100, ref_id: 42 } });
+    let v = await realVerify({ amountToman: 5000, authority: 'A1' });
+    assert.strictEqual(sent[0].body.amount, 50000);
+    assert.deepStrictEqual([v.ok, v.inconclusive, v.refId], [true, false, '42']);
+    reply({ data: { code: 101, ref_id: 42 } });
+    assert.strictEqual((await realVerify({ amountToman: 5000, authority: 'A1' })).ok, true);
+    reply({ data: { code: -50 }, errors: [] });
+    v = await realVerify({ amountToman: 5000, authority: 'A1' });
+    assert.deepStrictEqual([v.ok, v.inconclusive], [false, false]);
+    reply(null);
+    v = await realVerify({ amountToman: 5000, authority: 'A1' });
+    assert.deepStrictEqual([v.ok, v.inconclusive], [false, true]);
+    await assert.rejects(() => realVerify({ amountToman: 0, authority: 'A1' }));
+    await assert.rejects(() => realVerify({ amountToman: '5000', authority: 'A1' }));
+  } finally { global.fetch = realFetch; }
+});
+
+test('دو callback هم‌زمان برای سفارش چاپی: فقط یک‌بار paid و فقط یک ایمیل', async () => {
+  const o = newOrder({ kind: 'print' });
+  const mailsBefore = printMails.length;
+  stubVerify(async () => { await new Promise((r) => setTimeout(r, 25)); return { ok: true, code: 100, refId: '700' }; });
+  const rs = await Promise.all([callback(o.authority), callback(o.authority), callback(o.authority, 'NOK')]);
+  for (const r of rs) assert.match(r.headers.get('location'), /payment=ok/);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.strictEqual(o.status, 'paid');
+  assert.strictEqual(printMails.length - mailsBefore, 1);
+  orders = [];
+});
+
+test('سفارش failed قدیمی که authority دارد (ناشی از رفتار قبلی NOK) با تأیید زرین‌پال به paid برمی‌گردد؛ بدون تأیید failed می‌ماند', async () => {
+  const o = newOrder({ status: 'failed' });
+  stubVerify(() => ({ ok: false, code: -51 }));
+  assert.match((await callback(o.authority, 'NOK')).headers.get('location'), /payment=failed/);
+  assert.strictEqual(o.status, 'failed');
+  stubVerify(() => ({ ok: true, code: 100, refId: '66' }));
+  assert.match((await callback(o.authority)).headers.get('location'), /payment=ok/);
+  assert.strictEqual(o.status, 'paid');
+  orders = [];
+});
+
+// ---- تاریخچه‌ی پرداخت (فاز ۳ – اصلاح نهایی). دیتابیس: ساختگی (MOCK) ----
+const histRows = (id) => history.filter((h) => h.order_id === id).map((h) => [h.field, h.old_value, h.new_value]);
+
+test('[MOCK-DB] تاریخچه: pending → paid و وضعیت اولیه‌ی دیجیتال (completed) از مسیر HTTP ثبت می‌شود', async () => {
+  history = [];
+  const o = newOrder({ kind: 'digital' });
+  stubVerify(() => ({ ok: true, code: 100, refId: '31' }));
+  assert.match((await callback(o.authority)).headers.get('location'), /payment=ok/);
+  assert.deepStrictEqual(histRows(o.id), [['payment_status', 'pending', 'paid'], ['fulfillment_status', 'pending', 'completed']]);
+  assert.ok(history.every((h) => h.changed_by === null), 'بازیگر سیستمی: NULL، نه شناسه‌ی ساختگی');
+  orders = [];
+});
+
+test('[MOCK-DB] تاریخچه: failed قدیمی → paid ثبت می‌شود و سفارش چاپی وضعیت ارسال awaiting می‌گیرد', async () => {
+  history = [];
+  const o = newOrder({ kind: 'print', status: 'failed' });
+  stubVerify(() => ({ ok: true, code: 100, refId: '32' }));
+  await callback(o.authority, 'NOK');
+  assert.deepStrictEqual(histRows(o.id), [['payment_status', 'failed', 'paid'], ['shipping_status', 'not_applicable', 'awaiting']]);
+  orders = [];
+});
+
+test('[MOCK-DB] callback های هم‌زمان و تکراری: تاریخچه فقط یک دسته و فقط یک ایمیل', async () => {
+  history = [];
+  const o = newOrder({ kind: 'print' });
+  const mailsBefore = printMails.length;
+  stubVerify(async () => { await new Promise((r) => setTimeout(r, 20)); return { ok: true, code: 100, refId: '33' }; });
+  await Promise.all([callback(o.authority), callback(o.authority), callback(o.authority, 'NOK')]);
+  await callback(o.authority);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.strictEqual(history.filter((h) => h.order_id === o.id).length, 2);
+  assert.strictEqual(printMails.length - mailsBefore, 1);
+  orders = [];
+});
+
+test('[MOCK-DB] verify ناموفق یا خطای شبکه: وضعیت‌ها و تاریخچه بدون تغییر', async () => {
+  history = [];
+  const o = newOrder({ kind: 'print' });
+  const before = { ...o };
+  stubVerify(() => ({ ok: false, code: -51 }));
+  await callback(o.authority);
+  stubVerify(() => { throw new Error('ECONNRESET'); });
+  await callback(o.authority);
+  assert.deepStrictEqual({ ...o }, before);
+  assert.strictEqual(history.length, 0);
+  orders = [];
+});
+
+test('[MOCK-DB] بدون migration 002 (ستون‌های فاز ۳ نیست): پرداخت کار می‌کند ولی هیچ تاریخچه‌ای (و ادعایی) ثبت نمی‌شود', async () => {
+  history = [];
+  const o = newOrder({ kind: 'print' });
+  delete o.shipping_status; delete o.fulfillment_status;
+  stubVerify(() => ({ ok: true, code: 100, refId: '34' }));
+  const origErr = console.error; console.error = () => {};
+  try { assert.match((await callback(o.authority)).headers.get('location'), /payment=ok/); } finally { console.error = origErr; }
+  assert.strictEqual(o.status, 'paid');
+  assert.strictEqual(history.length, 0);
+  orders = [];
+});
+
+// ======================= لینک‌های امضاشده‌ی فایل (وابسته به کاربر) =======================
+const { createSignedPath, defaultTtl } = require('../utils/signedUrl');
+const linkFor = async (itemId, kind, userId) => (await (await get(`/api/items/${itemId}/file-url/${kind}`, userId)).json()).url;
+const withCookie = (p, userId) => fetch(base + p, { headers: { Cookie: cookieFor(userId) } });
+
+test('لینک فایل: به کاربر وابسته است، عمر پیش‌فرض ۳۰ دقیقه است و FILE_URL_TTL_SECONDS محدود می‌شود', async () => {
+  assert.throws(() => createSignedPath(10, 'pdf'), /کاربر/);
+  assert.throws(() => createSignedPath(10, 'pdf', { ttlSeconds: 60 }), /کاربر/);
+  const url = await linkFor(10, 'pdf', 3);
+  const q = new URL('http://x' + url).searchParams;
+  assert.strictEqual(q.get('uid'), '3');
+  const ttl = Number(q.get('exp')) - Math.floor(Date.now() / 1000);
+  assert.ok(ttl > 1790 && ttl <= 1800, `ttl=${ttl}`);
+  const prev = process.env.FILE_URL_TTL_SECONDS;
+  try {
+    process.env.FILE_URL_TTL_SECONDS = '5'; assert.strictEqual(defaultTtl(), 60);
+    process.env.FILE_URL_TTL_SECONDS = '999999'; assert.strictEqual(defaultTtl(), 7200);
+    process.env.FILE_URL_TTL_SECONDS = '600'; assert.strictEqual(defaultTtl(), 600);
+    process.env.FILE_URL_TTL_SECONDS = 'abc'; assert.strictEqual(defaultTtl(), 1800);
+  } finally { if (prev === undefined) delete process.env.FILE_URL_TTL_SECONDS; else process.env.FILE_URL_TTL_SECONDS = prev; }
+});
+
+test('لینک فایل: تغییر uid یا لینک قدیمیِ بدون uid ۴۰۳ است و لینک منقضی کار نمی‌کند', async () => {
+  const url = await linkFor(10, 'pdf', 3);
+  assert.strictEqual((await get(url)).status, 200);
+  assert.strictEqual((await get(url.replace('uid=3', 'uid=2'))).status, 403, 'uid دستکاری‌شده');
+  assert.strictEqual((await get(url.replace('uid=3', 'uid=abc'))).status, 403);
+  assert.strictEqual((await get(url.replace(/&uid=3/, ''))).status, 403, 'بدون uid (قالب قدیمی)');
+  assert.strictEqual((await get(createSignedPath(10, 'pdf', { userId: 3, ttlSeconds: -1 }))).status, 403, 'منقضی');
+});
+
+test('لینک فایل: لینک معتبر برای کسی که حق دسترسی ندارد، همچنان ۴۰۳ است (دسترسی هنگام پخش دوباره سنجیده می‌شود)', async () => {
+  const forged = createSignedPath(11, 'pdf', { userId: 3 }); // غریبه؛ امضا درست ولی خرید ندارد
+  assert.strictEqual((await get(forged)).status, 403);
+  orders.push({ id: 300, item_id: 11, buyer_id: 3, kind: 'print', status: 'paid' }); // چاپی دسترسی نمی‌دهد
+  assert.strictEqual((await get(forged)).status, 403);
+  orders = [];
+});
+
+test('لینک فایل: صاحب، ادمین و خریدار دیجیتال پخش می‌کنند (Range پشتیبانی می‌شود)؛ پس از لغو دسترسی ۴۰۳ می‌شود', async () => {
+  assert.strictEqual((await get(await linkFor(11, 'pdf', 1))).status, 200, 'صاحب');
+  assert.strictEqual((await get(await linkFor(11, 'pdf', 4))).status, 200, 'ادمین');
+  orders.push({ id: 301, item_id: 11, buyer_id: 2, kind: 'digital', status: 'paid' });
+  const url = await linkFor(11, 'audio', 2);
+  const ranged = await fetch(base + url, { headers: { Range: 'bytes=0-2' } });
+  assert.strictEqual(ranged.status, 206);
+  assert.strictEqual(await ranged.text(), 'ID3');
+  orders = []; // دسترسی خریدار برداشته شد
+  assert.strictEqual((await get(url)).status, 403);
+});
+
+test('لینک فایل: حساب مسدودشده بعد از صدور لینک دیگر پخش نمی‌کند', async () => {
+  const url = await linkFor(10, 'pdf', 3);
+  assert.strictEqual((await get(url)).status, 200);
+  users[3].is_blocked = true;
+  try { assert.strictEqual((await get(url)).status, 403); } finally { users[3].is_blocked = false; }
+});
+
+test('لینک فایل: کوکی کاربر دیگر همراه لینک رد می‌شود؛ کوکی خودِ کاربر و (پیش‌فرض) بدون کوکی قبول است', async () => {
+  const url = await linkFor(10, 'pdf', 3);
+  assert.strictEqual((await withCookie(url, 2)).status, 403, 'کاربر دیگرِ واردشده با لینک دیگری');
+  assert.strictEqual((await withCookie(url, 1)).status, 403, 'حتی صاحب اثر با لینک کاربر دیگر');
+  assert.strictEqual((await withCookie(url, 3)).status, 200, 'خودِ کاربر');
+  assert.strictEqual((await get(url)).status, 200, 'بدون کوکی در حالت پیش‌فرض (سازگار با <audio>/<iframe> در cross-site)');
+  const stale = await fetch(base + url, { headers: { Cookie: 'anketnevis_session=garbage' } });
+  assert.strictEqual(stale.status, 200, 'کوکی نامعتبر مثل نبودن کوکی است');
+});
+
+test('FILE_URL_REQUIRE_SESSION=true: بدون کوکیِ هم‌کاربر پخش نمی‌شود', async () => {
+  const url = await linkFor(10, 'pdf', 3);
+  process.env.FILE_URL_REQUIRE_SESSION = 'true';
+  try {
+    assert.strictEqual((await get(url)).status, 403, 'بدون کوکی');
+    assert.strictEqual((await withCookie(url, 2)).status, 403, 'کوکی کاربر دیگر');
+    assert.strictEqual((await withCookie(url, 3)).status, 200, 'کوکی خودِ کاربر');
+  } finally { delete process.env.FILE_URL_REQUIRE_SESSION; }
+});
+
 
 test('authority ناشناخته: بدون فراخوانی زرین‌پال به صفحه‌ی خطا می‌رود', async () => {
   const before = log.verifyCalls;

@@ -82,18 +82,24 @@ test('csrfGuard: بدون هدر سفارشی یا با Origin بیگانه رد
   assert.ok(run({ method: 'DELETE', headers: { 'x-requested-with': 'anketnevis' } }).passed);
 });
 
-test('لینک امضاشده: درست، دستکاری‌شده و منقضی', () => {
-  const url = new URL('http://x' + createSignedPath(7, 'pdf'));
+test('لینک امضاشده: درست، دستکاری‌شده، منقضی و وابسته به کاربر', () => {
+  const url = new URL('http://x' + createSignedPath(7, 'pdf', { userId: 42 }));
   const exp = url.searchParams.get('exp');
+  const uid = url.searchParams.get('uid');
   const sig = url.searchParams.get('sig');
-  assert.ok(verifySigned('7', 'pdf', exp, sig));
-  assert.ok(!verifySigned('8', 'pdf', exp, sig), 'اثر دیگر');
-  assert.ok(!verifySigned('7', 'audio', exp, sig), 'نوع دیگر');
-  assert.ok(!verifySigned('7', 'pdf', Number(exp) + 1000, sig), 'تمدید انقضا');
-  assert.ok(!verifySigned('7', 'pdf', exp, sig.slice(0, -2) + 'AA'));
-  const expired = new URL('http://x' + createSignedPath(7, 'pdf', -10));
-  assert.ok(!verifySigned('7', 'pdf', expired.searchParams.get('exp'), expired.searchParams.get('sig')));
-  assert.ok(!verifySigned('7', 'pdf', undefined, undefined));
+  assert.strictEqual(verifySigned('7', 'pdf', exp, uid, sig), 42, 'شناسه‌ی کاربر لینک برمی‌گردد');
+  assert.strictEqual(verifySigned('8', 'pdf', exp, uid, sig), null, 'اثر دیگر');
+  assert.strictEqual(verifySigned('7', 'audio', exp, uid, sig), null, 'نوع دیگر');
+  assert.strictEqual(verifySigned('7', 'pdf', Number(exp) + 1000, uid, sig), null, 'تمدید انقضا');
+  assert.strictEqual(verifySigned('7', 'pdf', exp, '43', sig), null, 'کاربر دیگر');
+  assert.strictEqual(verifySigned('7', 'pdf', exp, '0', sig), null);
+  assert.strictEqual(verifySigned('7', 'pdf', exp, 'abc', sig), null);
+  assert.strictEqual(verifySigned('7', 'pdf', exp, uid, sig.slice(0, -2) + 'AA'), null);
+  const expired = new URL('http://x' + createSignedPath(7, 'pdf', { userId: 42, ttlSeconds: -10 }));
+  assert.strictEqual(verifySigned('7', 'pdf', expired.searchParams.get('exp'), expired.searchParams.get('uid'), expired.searchParams.get('sig')), null);
+  assert.strictEqual(verifySigned('7', 'pdf', undefined, undefined, undefined), null);
+  assert.throws(() => createSignedPath(7, 'pdf'), 'بدون کاربر ساخته نمی‌شود');
+  assert.throws(() => createSignedPath(7, 'pdf', { userId: 0 }));
 });
 
 test('تشخیص نوع واقعی فایل از روی محتوا', () => {

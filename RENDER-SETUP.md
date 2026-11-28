@@ -33,6 +33,7 @@ DB_SSL_REJECT_UNAUTHORIZED=false
 SUPABASE_URL=https://wvuozwncudcmbdehtbjq.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=<کلید مرحله ۲>
 SUPABASE_BUCKET=books
+SUPABASE_COVERS_BUCKET=publication-covers   # فاز ۵: bucket خصوصی کاور آثر (اختیاری؛ پیش‌فرض همین نام). راهنما: SUPABASE-STORAGE-SETUP.md
 BREVO_API_KEY=<کلید مرحله ۳>
 MAIL_FROM_EMAIL=<ایمیل فرستنده‌ی تأییدشده در Brevo>
 MAIL_FROM_NAME=آنکت‌نویس
@@ -48,6 +49,13 @@ Source:      /api/*
 Destination: https://anketnevis.onrender.com/api/*
 Action:      Rewrite
 ```
+۱-ب. (فاز ۱ — مسیریابی) یک قانون دوم **زیر** قانون بالا اضافه کنید تا رفرش و لینک مستقیم صفحه‌های داخلی (مثل /dashboard یا /publications/5) کار کند:
+```
+Source:      /*
+Destination: /index.html
+Action:      Rewrite
+```
+ترتیب مهم است: قانون /api/* باید بالاتر از /* باشد. طبق مستندات Render قانون‌ها به ترتیب فهرست بررسی می‌شوند و برای مسیری که فایل استاتیک واقعی دارد (assets، favicon) اصلاً قانونی اجرا نمی‌شود. بعد از ذخیره، یک بار آدرس مثل https://anketnevis-1.onrender.com/pricing را مستقیم باز کنید و https://anketnevis-1.onrender.com/api/health (یا هر مسیر API که دارید) را هم امتحان کنید.
 ۲. در Environment این دو متغیر را بگذارید:
 ```
 VITE_API_URL=/

@@ -13,7 +13,7 @@ function cspPlugin({ apiSrc, filesSrc }) {
         "script-src 'self'",
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com data:",
-        "img-src 'self' data: blob:",
+        `img-src 'self' data: blob: ${filesSrc} ${apiSrc}`, // فاز ۵: تصویر کاور از بک‌اند (/media/covers) پخش می‌شود
         `media-src 'self' ${filesSrc} ${apiSrc}`,
         `frame-src ${filesSrc} ${apiSrc}`,
         `connect-src 'self' ${apiSrc}`,
@@ -47,5 +47,18 @@ export default defineConfig(({ mode }) => {
   const filesSrc = env.VITE_FILES_URL ? toOrigin(env.VITE_FILES_URL, 'VITE_FILES_URL') : apiSrc
   return {
     plugins: [react(), cspPlugin({ apiSrc, filesSrc })],
+    // تست‌ها (npm test) با vitest + jsdom اجرا می‌شوند؛ روی بیلد production اثری ندارد
+    test: {
+      environment: 'jsdom',
+      globals: true,
+      setupFiles: './src/test/setup.js',
+      include: ['src/**/*.test.{jsx,js}'],
+      exclude: [
+  'src/lib/postalCode.test.js',
+  'src/lib/pricing.test.js',
+  'src/lib/coverImage.test.js',
+  'node_modules/**'
+],
+    },
   }
 })

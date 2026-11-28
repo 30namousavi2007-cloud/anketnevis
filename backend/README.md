@@ -63,3 +63,12 @@ npm run dev
 | POST | `/api/auth/login` | ورود با ایمیل و رمز عبور |
 | GET | `/api/auth/me` | دریافت اطلاعات کاربر لاگین‌شده (نیاز به هدر `Authorization: Bearer <token>`) |
 | GET | `/api/health` | بررسی سلامت سرور |
+| GET | `/api/pricing` | (فاز ۴، عمومی) انواع سفارش، فعال/غیرفعال، مبلغ ثابت فعال و محدوده‌ی قیمت. واحد: تومان |
+| GET | `/api/pricing/quote?itemId=&kind=digital\|print` | (فاز ۴، عمومی) ریز قیمت: `itemPrice`، `fees[]`، `total` |
+| POST | `/api/payments/checkout` | `{ itemId, kind, shipping?, expectedAmount? }`. مبلغ همیشه سمت سرور محاسبه می‌شود؛ `expectedAmount` فقط مقایسه می‌شود (۴۰۹ با `code: "PRICE_CHANGED"`) |
+| GET | `/api/admin/pricing` | (فقط ادمین) انواع سفارش با قیمت فعلی + همه‌ی قاعده‌ها |
+| PUT | `/api/admin/pricing/order-types/:code` | (ادمین) `{ nameFa?, descriptionFa?, isActive? }` |
+| POST | `/api/admin/pricing/rules` | (ادمین) ساخت قاعده: `{ orderType, ruleType: "flat_fee"\|"price_limits", labelFa, feeAmount \| minPrice+maxPrice, note?, isActive? }` |
+| PUT | `/api/admin/pricing/rules/:id` | (ادمین) ویرایش مقدار/عنوان/یادداشت |
+| POST | `/api/admin/pricing/rules/:id/activate` و `/deactivate` | (ادمین) حداکثر یک قاعده‌ی فعال برای هر (نوع سفارش، نوع قاعده)؛ تداخل → ۴۰۹ |
+| GET | `/api/admin/pricing/preview?orderType=&itemId=` | (ادمین) کدام قاعده اعمال می‌شود و مبلغ نهایی |

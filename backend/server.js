@@ -9,6 +9,12 @@ const adminRoutes = require('./routes/admin');
 const authorsRoutes = require('./routes/authors');
 const paymentsRoutes = require('./routes/payments');
 const ordersRoutes = require('./routes/orders');
+const trackingRoutes = require('./routes/tracking');
+const myOrdersRoutes = require('./routes/myOrders');
+const adminOrdersRoutes = require('./routes/adminOrders');
+const adminPricingRoutes = require('./routes/adminPricing');
+const pricingRoutes = require('./routes/pricing');
+const mediaRoutes = require('./routes/media');
 const { allowedOrigins, securityHeaders, csrfGuard, rateLimit, emailKey } = require('./utils/security');
 const compressJson = require('./utils/compressJson');
 
@@ -58,9 +64,19 @@ app.use('/api/auth/register', rateLimit({ windowMs: 60 * MIN, max: 10, message: 
 app.use('/api/auth/admin-setup', rateLimit({ windowMs: 60 * MIN, max: 5, message: tooMany }));
 
 app.use('/api/payments/checkout', rateLimit({ windowMs: 10 * MIN, max: 20, message: tooMany }));
+app.use('/api/payments/callback', rateLimit({ windowMs: 10 * MIN, max: 60, message: tooMany })); // هر فراخوانی ممکن است یک verify به درگاه بزند
+// پیگیری عمومی سفارش: بدون ورود در دسترس است، پس محدودیت سخت‌گیرانه‌ی هر آی‌پی برای جلوگیری از حدس‌زدن کدها
+app.use('/api/tracking', rateLimit({ windowMs: 10 * MIN, max: 30, message: tooMany }));
+// قیمت‌های عمومی: بدون ورود در دسترس‌اند، پس محدودیت جدا دارند
+app.use('/api/pricing', rateLimit({ windowMs: 10 * MIN, max: 120, message: tooMany }));
 app.post('/api/items/:id/comments', rateLimit({ windowMs: 10 * MIN, max: 30, message: tooMany }));
 app.post('/api/items/:id/rating', rateLimit({ windowMs: 10 * MIN, max: 60, message: tooMany }));
 app.post('/api/items/:id/files', rateLimit({ windowMs: 60 * MIN, max: 30, message: tooMany }));
+// فاز ۵: آپلود/حذف کاور (آپلود تا ۵ مگابایت در حافظه؛ پس سخت‌گیرانه محدود می‌شود)
+app.post('/api/items/:id/cover', rateLimit({ windowMs: 10 * MIN, max: 30, message: tooMany }));
+app.delete('/api/items/:id/cover', rateLimit({ windowMs: 10 * MIN, max: 30, message: tooMany }));
+// پخش عمومی تصویر کاور (خارج از /api تا سهمیه‌ی API را مصرف نکند)
+app.use('/media', rateLimit({ windowMs: MIN, max: 600 }));
 
 // بررسی سلامت سرور
 app.get('/api/health', (req, res) => {
@@ -70,10 +86,16 @@ app.get('/api/health', (req, res) => {
 
 app.use('/api/auth', authRoutes);
 app.use('/api/items', itemsRoutes);
+app.use('/api/admin/orders', adminOrdersRoutes); // قبل از adminRoutes تا مسیر دقیق‌تر اول بررسی شود
+app.use('/api/admin/pricing', adminPricingRoutes); // فاز ۴: مدیریت قیمت‌گذاری (فقط ادمین؛ قبل از adminRoutes)
 app.use('/api/admin', adminRoutes);
 app.use('/api/authors', authorsRoutes);
+app.use('/api/pricing', pricingRoutes); // فاز ۴: پیکربندی عمومی و ریز قیمت (فقط خواندنی)
 app.use('/api/payments', paymentsRoutes);
 app.use('/api/orders', ordersRoutes);
+app.use('/api/tracking', trackingRoutes);
+app.use('/api/my-orders', myOrdersRoutes);
+app.use('/media', mediaRoutes); // فاز ۵: تصویر کاور آثر
 
 // هندلر خطای ۴۰۴ برای مسیرهای ناشناخته
 app.use((req, res) => {
@@ -95,9 +117,16 @@ process.on('unhandledRejection', (reason) => {
 
 if (require.main === module) {
   // هنگام راه‌اندازی اتصال دیتابیس یک‌بار آزمایش می‌شود تا خطای گواهی TLS یا آدرس غلط همان لحظه در لاگ دیده شود
-  require('./db/pool')
+  const dbPool = require('./db/pool');
+  dbPool
     .query('SELECT 1')
-    .then(() => console.log('✅ اتصال به دیتابیس برقرار است.'))
+    .then(() => {
+      console.log('✅ اتصال به دیتابیس برقرار است.');
+      // فقط هشدار می‌دهد (رمز یا آدرس اتصال چاپ نمی‌شود): نقش اتصال باید بتواند RLS جدول order_status_history را دور بزند
+      return require('./db/rlsCheck').checkRlsAccess(dbPool)
+        .then((r) => (r.level === 'warn' ? console.warn('⚠️  RLS:', r.message) : console.log(`ℹ️  RLS: ${r.message}`)))
+        .catch((err) => console.warn('بررسی نقش RLS انجام نشد:', err.code || 'خطا'));
+    })
     .catch((err) => {
       console.error('❌ اتصال به دیتابیس برقرار نشد:', err.message);
       if (/self[- ]signed|unable to verify|certificate/i.test(err.message)) {

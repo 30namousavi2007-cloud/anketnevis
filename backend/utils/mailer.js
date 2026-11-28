@@ -120,6 +120,7 @@ async function sendPrintOrderEmail(toEmails, order, buyer) {
     ['نام گیرنده', order.ship_name],
     ['آدرس', order.ship_address],
     ['شماره تماس', order.ship_phone],
+    ...(order.ship_postal_code ? [['کد پستی', order.ship_postal_code]] : []),
     ['خریدار (حساب کاربری)', `${buyer.name || ''} ${buyer.email ? `(${buyer.email})` : ''}`.trim()],
   ];
   const text = ['سفارش جدید نسخه‌ی چاپی در آنکت‌نویس', '', ...rows.map(([k, v]) => `${k}: ${v}`)].join('\n');

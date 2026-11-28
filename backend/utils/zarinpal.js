@@ -51,6 +51,8 @@ function errorMessage(json, fallback) {
 
 // درخواست پرداخت → { authority, url }
 async function requestPayment({ amountToman, callbackUrl, description, email }) {
+  // مبلغ باید عدد صحیح مثبت (تومان) باشد؛ هیچ‌وقت مبلغ نامعتبر یا اعشاری به درگاه نمی‌رود
+  if (!Number.isSafeInteger(amountToman) || amountToman <= 0) throw new Error('مبلغ سفارش برای درخواست پرداخت نامعتبر است.');
   const json = await postJson('/pg/v4/payment/request.json', {
     merchant_id: merchantId(),
     amount: amountToman * 10,
@@ -68,7 +70,10 @@ async function requestPayment({ amountToman, callbackUrl, description, email }) 
 }
 
 // تأیید پرداخت. کد ۱۰۰ = تأیید شد، ۱۰۱ = قبلاً تأیید شده بود.
+// مبلغ همیشه از سفارشِ ذخیره‌شده در دیتابیس می‌آید (نه از مرورگر)؛ اگر با مبلغ پرداخت‌شده نخواند، خودِ زرین‌پال تأیید را رد می‌کند.
+// inconclusive=true یعنی پاسخ قابل‌اعتمادی از زرین‌پال نرسید (پاسخ خراب یا بدون کد)؛ نباید آن را «پرداخت ناموفق» فرض کرد.
 async function verifyPayment({ amountToman, authority }) {
+  if (!Number.isSafeInteger(amountToman) || amountToman <= 0) throw new Error('مبلغ سفارش برای تأیید پرداخت نامعتبر است.');
   const json = await postJson('/pg/v4/payment/verify.json', {
     merchant_id: merchantId(),
     amount: amountToman * 10,
@@ -78,6 +83,7 @@ async function verifyPayment({ amountToman, authority }) {
   return {
     ok: code === 100 || code === 101,
     code,
+    inconclusive: typeof code !== 'number' && typeof json?.errors?.code !== 'number',
     refId: json?.data?.ref_id != null ? String(json.data.ref_id) : null,
     raw: json,
   };

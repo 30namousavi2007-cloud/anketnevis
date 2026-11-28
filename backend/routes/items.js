@@ -1,4 +1,5 @@
 const express = require('express');
+const jwt = require('jsonwebtoken');
 const fs = require('fs');
 const path = require('path');
 const pool = require('../db/pool');
@@ -9,6 +10,10 @@ const { userHasAccess } = require('../utils/access');
 const { createSignedPath, verifySigned } = require('../utils/signedUrl');
 const { isRealPdf, audioKind } = require('../utils/fileSignature');
 const storage = require('../utils/storage');
+const { coverUpload, uploadErrorResponse } = require('../middleware/coverUpload');
+const { replaceCover, removeCover, discardObject, CoverError } = require('../utils/coverService');
+const { getSessionToken } = require('../utils/session');
+const { getPriceLimits, parseItemPrices, PricingError } = require('../utils/pricing');
 
 const router = express.Router();
 
@@ -21,19 +26,9 @@ router.param('id', (req, res, next, id) => {
 const VALID_CATEGORIES = ['books', 'articles'];
 
 // قیمت‌ها به تومان. price خالی/۰ = رایگان. printPrice خالی = نسخه‌ی چاپی ندارد.
-function parsePrices(body) {
-  const rawPrice = body.price === '' || body.price == null ? 0 : Number(body.price);
-  if (!Number.isInteger(rawPrice) || rawPrice < 0 || rawPrice > 100000000) {
-    return { error: 'قیمت نسخه‌ی دیجیتال باید عددی صحیح و حداقل ۰ باشد (۰ یعنی رایگان).' };
-  }
-  let printPrice = null;
-  if (body.printPrice !== '' && body.printPrice != null) {
-    printPrice = Number(body.printPrice);
-    if (!Number.isInteger(printPrice) || printPrice < 1000 || printPrice > 100000000) {
-      return { error: 'قیمت نسخه‌ی چاپی باید حداقل ۱۰۰۰ تومان باشد (یا خالی بگذارید).' };
-    }
-  }
-  return { price: rawPrice, printPrice };
+// محدوده‌ی مجاز (حداقل/حداکثر) از قاعده‌های فعال «محدوده‌ی قیمت» پنل مدیریت می‌آید؛ بدون قاعده همان مقدارهای قبلی (فاز ۴: utils/pricing.js).
+async function parsePrices(body) {
+  return parseItemPrices(body, await getPriceLimits(pool));
 }
 
 // قبل از پخش فایل، مطمئن می‌شود کاربر اجازه‌ی دسترسی به اثر را دارد (رایگان، صاحب، ادمین یا خریدار)
@@ -49,6 +44,18 @@ async function checkFileAccess(req, res, columns) {
     return null;
   }
   return item;
+}
+
+// شناسه‌ی کاربرِ کوکی نشست (اگر کوکی معتبر همراه درخواست باشد)، وگرنه null. کوکی نامعتبر/منقضی مثل «بدون کوکی» است.
+function sessionUserIdFromRequest(req) {
+  const token = getSessionToken(req);
+  if (!token) return null;
+  try {
+    const payload = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
+    return Number.isInteger(payload.userId) ? payload.userId : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 // حذف امن یک فایل قدیمی از دیسک (اگر وجود داشته باشد)
@@ -122,7 +129,7 @@ router.post('/', requireAuth, requireAuthor, async (req, res) => {
       return res.status(400).json({ error: 'دسته‌بندی معتبر نیست.' });
     }
 
-    const prices = parsePrices(req.body);
+    const prices = await parsePrices(req.body);
     if (prices.error) return res.status(400).json({ error: prices.error });
 
     const itemType = category === 'books' ? 'صوتی و PDF' : 'مقاله PDF';
@@ -149,6 +156,8 @@ router.post('/', requireAuth, requireAuthor, async (req, res) => {
 
     res.status(201).json({ item: serializeItem(result.rows[0]) });
   } catch (err) {
+    // محدوده‌ی قیمت قابل خواندن نیست (قبل از هر نوشتن در دیتابیس): پاسخ ۵۰۳ امن و بدون جزئیات فنی
+    if (err instanceof PricingError) return res.status(err.status).json({ error: err.message, code: err.code });
     console.error('خطا در انتشار اثر:', err);
     res.status(500).json({ error: 'مشکلی در سرور پیش آمد.' });
   }
@@ -239,6 +248,55 @@ router.post('/:id/files', requireAuth, requireAuthor, async (req, res) => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// فاز ۵: تصویر کاور اثر
+// ---------------------------------------------------------------------------
+// POST /api/items/:id/cover  (multipart، فیلد «cover») → آپلود یا جایگزینی کاور (فقط صاحب اثر)
+// مالکیت «قبل از» خواندن بدنه‌ی آپلود بررسی می‌شود تا کاربر غیرمجاز نتواند حافظه‌ی سرور را مصرف کند.
+router.post('/:id/cover', requireAuth, requireAuthor, async (req, res) => {
+  let item;
+  try {
+    item = (await pool.query('SELECT * FROM items WHERE id = $1', [req.params.id])).rows[0];
+  } catch (err) {
+    console.error('خطا در بررسی اثر:', err.code || err.name);
+    return res.status(500).json({ error: 'مشکلی در سرور پیش آمد.' });
+  }
+  if (!item) return res.status(404).json({ error: 'اثر مورد نظر پیدا نشد.' });
+  if (item.owner_id !== req.user.id) return res.status(403).json({ error: 'فقط صاحب اثر می‌تواند کاور آن را تغییر دهد.' });
+
+  coverUpload(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      const r = uploadErrorResponse(uploadErr);
+      return res.status(r.status).json({ error: r.error });
+    }
+    if (!req.file || !req.file.buffer) return res.status(400).json({ error: 'تصویری انتخاب نشده است.' });
+    try {
+      const row = await replaceCover(pool, item, req.file.buffer);
+      res.json({ item: serializeItem(row) });
+    } catch (err) {
+      if (err instanceof CoverError) return res.status(err.status).json({ error: err.message, code: err.code });
+      console.error('خطا در ذخیره‌ی کاور:', err.code || err.name);
+      res.status(500).json({ error: 'مشکلی در سرور پیش آمد.' });
+    }
+  });
+});
+
+// DELETE /api/items/:id/cover → حذف کاور (صاحب اثر یا ادمین)؛ اثر بدون کاور به کار خود ادامه می‌دهد
+router.delete('/:id/cover', requireAuth, async (req, res) => {
+  try {
+    const item = (await pool.query('SELECT * FROM items WHERE id = $1', [req.params.id])).rows[0];
+    if (!item) return res.status(404).json({ error: 'اثر مورد نظر پیدا نشد.' });
+    const isOwner = item.owner_id === req.user.id;
+    if (!isOwner && req.user.role !== 'admin') return res.status(403).json({ error: 'شما اجازه‌ی حذف کاور این اثر را ندارید.' });
+    const { row } = await removeCover(pool, item);
+    res.json({ item: serializeItem(row) });
+  } catch (err) {
+    if (err instanceof CoverError) return res.status(err.status).json({ error: err.message, code: err.code });
+    console.error('خطا در حذف کاور:', err.code || err.name);
+    res.status(500).json({ error: 'مشکلی در سرور پیش آمد.' });
+  }
+});
+
 // GET /api/items/:id/file-url/:kind  (kind = pdf | audio)
 // بعد از بررسی دسترسی (رایگان / صاحب اثر / ادمین / خریدار)، یک لینک امضاشده و کوتاه‌عمر برمی‌گرداند.
 router.get('/:id/file-url/:kind', requireAuth, async (req, res) => {
@@ -251,26 +309,46 @@ router.get('/:id/file-url/:kind', requireAuth, async (req, res) => {
     if (!item) return;
     if (!item[column]) return res.status(404).json({ error: 'فایلی برای این اثر یافت نشد.' });
 
-    res.json({ url: createSignedPath(item.id, kind) });
+    res.json({ url: createSignedPath(item.id, kind, { userId: req.user.id }) });
   } catch (err) {
     console.error('خطا در ساخت لینک فایل:', err);
     res.status(500).json({ error: 'مشکلی در سرور پیش آمد.' });
   }
 });
 
-// GET /api/items/:id/stream/:kind?exp=...&sig=...  → نمایش PDF یا پخش صوت (با Range)
-// لینک فقط با امضای معتبر و منقضی‌نشده کار می‌کند؛ توکن ورود هیچ‌وقت در آدرس نمی‌آید.
+// GET /api/items/:id/stream/:kind?exp=...&uid=...&sig=...  → نمایش PDF یا پخش صوت (با Range)
+// لینک فقط با امضای معتبر و منقضی‌نشده کار می‌کند و به کاربرِ صادرکننده وابسته است؛ توکن ورود هیچ‌وقت در آدرس نمی‌آید.
+// هنگام پخش:
+//  1) امضا (شامل uid) بررسی می‌شود؛
+//  2) کاربرِ لینک دوباره از دیتابیس خوانده می‌شود (حساب مسدود یا حذف‌شده رد می‌شود)؛
+//  3) اگر کوکی نشست همراه درخواست باشد و متعلق به کاربر دیگری باشد، رد می‌شود (لینکِ دست‌به‌دست‌شده بین کاربران واردشده)؛
+//  4) دسترسی همان کاربر به اثر (رایگان/صاحب/ادمین/خریدار) دوباره سنجیده می‌شود.
+// نکته: مرورگر برای <audio>/<iframe> در استقرار cross-site ممکن است کوکی نفرستد، پس به‌طور پیش‌فرض نبودِ کوکی رد نمی‌شود
+// (لینک تا انقضا مثل یک «bearer» است). با FILE_URL_REQUIRE_SESSION=true (برای دامنه‌ی هم‌سایت/same-site) وجود کوکیِ هم‌کاربر اجباری می‌شود.
 router.get('/:id/stream/:kind', async (req, res) => {
   try {
     const { id, kind } = req.params;
     if (kind !== 'pdf' && kind !== 'audio') return res.status(404).json({ error: 'نوع فایل نامعتبر است.' });
-    if (!verifySigned(id, kind, req.query.exp, req.query.sig)) {
+    const linkUserId = verifySigned(id, kind, req.query.exp, req.query.uid, req.query.sig);
+    if (!linkUserId) {
       return res.status(403).json({ error: 'لینک فایل نامعتبر یا منقضی شده است. صفحه را دوباره باز کنید.' });
     }
+    const denied = () => res.status(403).json({ error: 'دسترسی به این فایل مجاز نیست. صفحه را دوباره باز کنید.' });
+
+    const userResult = await pool.query('SELECT id, name, email, role, is_blocked, password_changed_at FROM users WHERE id = $1', [linkUserId]);
+    const linkUser = userResult.rows[0];
+    if (!linkUser || linkUser.is_blocked) return denied();
+
+    const sessionUserId = sessionUserIdFromRequest(req);
+    if (sessionUserId !== null && sessionUserId !== linkUser.id) return denied();
+    if (sessionUserId === null && String(process.env.FILE_URL_REQUIRE_SESSION || '').toLowerCase() === 'true') return denied();
 
     const column = kind === 'pdf' ? 'pdf_filename' : 'audio_filename';
-    const result = await pool.query(`SELECT ${column} AS filename FROM items WHERE id = $1`, [id]);
-    const filename = result.rows[0]?.filename;
+    const result = await pool.query(`SELECT id, owner_id, price, ${column} FROM items WHERE id = $1`, [id]);
+    const item = result.rows[0];
+    if (!item) return res.status(404).json({ error: 'فایلی برای این اثر یافت نشد.' });
+    if (!(await userHasAccess({ id: linkUser.id, role: linkUser.role }, item))) return denied();
+    const filename = item[column];
     if (!filename) return res.status(404).json({ error: 'فایلی برای این اثر یافت نشد.' });
 
     if (kind === 'pdf') {
@@ -301,7 +379,7 @@ router.put('/:id', requireAuth, requireAuthor, async (req, res) => {
       return res.status(403).json({ error: 'فقط صاحب اثر می‌تواند آن را ویرایش کند.' });
     }
 
-    const prices = parsePrices(req.body);
+    const prices = await parsePrices(req.body);
     if (prices.error) return res.status(400).json({ error: prices.error });
 
     const itemType = category === 'books' ? 'صوتی و PDF' : 'مقاله PDF';
@@ -319,6 +397,8 @@ router.put('/:id', requireAuth, requireAuthor, async (req, res) => {
 
     res.json({ item: serializeItem(result.rows[0]) });
   } catch (err) {
+    // محدوده‌ی قیمت قابل خواندن نیست (قبل از هر نوشتن در دیتابیس): پاسخ ۵۰۳ امن و بدون جزئیات فنی
+    if (err instanceof PricingError) return res.status(err.status).json({ error: err.message, code: err.code });
     console.error('خطا در ویرایش اثر:', err);
     res.status(500).json({ error: 'مشکلی در سرور پیش آمد.' });
   }
@@ -327,7 +407,7 @@ router.put('/:id', requireAuth, requireAuthor, async (req, res) => {
 // DELETE /api/items/:id  → حذف اثر (صاحب اثر، یا ادمین برای مدیریت محتوا)
 router.delete('/:id', requireAuth, async (req, res) => {
   try {
-    const existing = await pool.query('SELECT owner_id, pdf_filename, audio_filename FROM items WHERE id = $1', [req.params.id]);
+    const existing = await pool.query('SELECT owner_id, pdf_filename, audio_filename, cover_image_path FROM items WHERE id = $1', [req.params.id]);
     const item = existing.rows[0];
     if (!item) return res.status(404).json({ error: 'اثر مورد نظر پیدا نشد.' });
 
@@ -342,6 +422,7 @@ router.delete('/:id', requireAuth, async (req, res) => {
 
     storage.remove(item.pdf_filename);
     storage.remove(item.audio_filename);
+    if (item.cover_image_path) await discardObject(pool, item.cover_image_path, 'item-deleted');
 
     res.json({ deleted: true });
   } catch (err) {
